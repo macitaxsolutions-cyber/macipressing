@@ -10,7 +10,7 @@
 <title>Maci Pressing — Gestion</title>
 <!-- Numéro de version de la page : à changer à chaque déploiement pour que les appareils restés ouverts
      en continu (tablettes de caisse) détectent la mise à jour et se rechargent tout seuls. -->
-<meta name="app-version" content="2026-11-20-2">
+<meta name="app-version" content="2026-11-27-1">
 <!-- PWA -->
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#2D4A3E">
@@ -25,7 +25,7 @@
   // téléphone ouvert ponctuellement récupère une version plus fraîche. On vérifie donc régulièrement, en
   // relisant directement index.html sur le serveur, si le numéro de version a changé — et si oui, on
   // recharge la page pour appliquer la nouvelle version.
-  const APP_VERSION_ACTUELLE = '2026-11-20-2';
+  const APP_VERSION_ACTUELLE = '2026-11-27-1';
   let dejaRecharge = false;
   // Une mise à jour ne doit JAMAIS recharger la page pendant qu'un caissier a l'écran ouvert et actif :
   // s'il est en train de saisir une commande (données pas encore enregistrées, donc pas encore dans la
@@ -13307,6 +13307,10 @@ function RemunerationGerantView({ site }){
   const [plageFin, setPlageFin] = useState(today);
   const [onglet, setOnglet] = useState('repasseurs'); // 'repasseurs' | 'caissiers' | 'tout'
   const [caissiersDeplies, setCaissiersDeplies] = useState({}); // empId -> true si toutes les commandes sont affichées
+  // Traçabilité côté repasseur (demande du 27/11/2026) : mêmes 3 cartes cliquables « Total repassé / Total
+  // payé / Impayé par l'entreprise » que sur la page « Ma rémunération » du repasseur, mais consolidées
+  // pour TOUS les repasseurs — au clic, détail ticket par ticket (avec le nom du repasseur en plus).
+  const [detailStatsSelectionne, setDetailStatsSelectionne] = useState(null); // null | 'repasse' | 'paye' | 'impaye'
   const remunerations = site.remunerations || [];
   const commandes = site.commandes || [];
   const employes = site.employes || [];
@@ -13402,6 +13406,14 @@ function RemunerationGerantView({ site }){
   const totalRem = Object.values(bilanRepasseurs).reduce((s,b)=>s+b.montant,0);
   const totalArticlesRepasseurs = Object.values(bilanRepasseurs).reduce((s,b)=>s+b.totalArticles,0);
 
+  // Lignes de traçabilité (tous repasseurs confondus) pour les 3 cartes cliquables ci-dessous.
+  const remunerationsRepasseurPeriode = useMemo(() => {
+    return remunerations.filter(r => r.type === 'repassage' && dansPeriode(r.date));
+  }, [remunerations, bornes]);
+  const totalRepasseStatsG = remunerationsRepasseurPeriode.reduce((s,r)=>s+Number(r.montant),0);
+  const totalPayeStatsG = remunerationsRepasseurPeriode.filter(r=>r.statutPaiement==='paye').reduce((s,r)=>s+Number(r.montant),0);
+  const totalImpayeStatsG = totalRepasseStatsG - totalPayeStatsG;
+
   return (
     <div>
       <PageHeader title="Rémunérations & Traçabilité" subtitle={periodeLabel} />
@@ -13446,6 +13458,70 @@ function RemunerationGerantView({ site }){
           </button>
         ))}
       </div>
+
+      {/* TRAÇABILITÉ REPASSEURS — cartes cliquables (tous repasseurs confondus) */}
+      {(onglet === 'repasseurs' || onglet === 'tout') && (
+        <div style={{marginBottom:24}}>
+          <h2 style={{fontSize:16, color:'var(--pine)', marginBottom:12}}>🔍 Traçabilité — tous repasseurs</h2>
+          <div style={{display:'grid', gridTemplateColumns:'repeat(3,1fr)', gap:14, marginBottom:4}}>
+            <div onClick={()=>setDetailStatsSelectionne(detailStatsSelectionne==='repasse' ? null : 'repasse')} style={{cursor:'pointer', borderRadius:12, outline: detailStatsSelectionne==='repasse' ? '2px solid var(--pine)' : 'none', outlineOffset:2}}>
+              <StatCard label={`Total repassé — ${periodeLabel}`} value={fmtGNF(totalRepasseStatsG)} icon="shirt" onClick={()=>{}} />
+            </div>
+            <div onClick={()=>setDetailStatsSelectionne(detailStatsSelectionne==='paye' ? null : 'paye')} style={{cursor:'pointer', borderRadius:12, outline: detailStatsSelectionne==='paye' ? '2px solid var(--pine)' : 'none', outlineOffset:2}}>
+              <StatCard label={`Total payé — ${periodeLabel}`} value={fmtGNF(totalPayeStatsG)} icon="euro" onClick={()=>{}} />
+            </div>
+            <div onClick={()=>setDetailStatsSelectionne(detailStatsSelectionne==='impaye' ? null : 'impaye')} style={{cursor:'pointer', borderRadius:12, outline: detailStatsSelectionne==='impaye' ? '2px solid var(--pine)' : 'none', outlineOffset:2}}>
+              <StatCard label={`Impayé par l'entreprise — ${periodeLabel}`} value={fmtGNF(totalImpayeStatsG)} icon="euro" tone={totalImpayeStatsG>0?'danger':'default'} onClick={()=>{}} />
+            </div>
+          </div>
+
+          {detailStatsSelectionne && (() => {
+            const lignes = detailStatsSelectionne === 'repasse' ? remunerationsRepasseurPeriode
+              : detailStatsSelectionne === 'paye' ? remunerationsRepasseurPeriode.filter(r=>r.statutPaiement==='paye')
+              : remunerationsRepasseurPeriode.filter(r=>r.statutPaiement!=='paye');
+            const titreDetail = detailStatsSelectionne === 'repasse' ? 'Total repassé' : detailStatsSelectionne === 'paye' ? 'Total payé' : 'Impayé par l\'entreprise';
+            const triees = [...lignes].sort((a,b) => new Date(b.date) - new Date(a.date));
+            return (
+              <div style={{marginBottom:8, marginTop:10}}>
+                <h3 style={{fontSize:14.5, color:'var(--pine)', margin:'10px 0 6px'}}>Détail — {titreDetail} — {periodeLabel}</h3>
+                <p style={{fontSize:12.5, color:'var(--steam)', margin:'0 0 10px'}}>{triees.length} commande(s)/ticket(s) sur cette période.</p>
+                {triees.length === 0 ? (
+                  <div className="card" style={{padding:'1.25rem', textAlign:'center', color:'var(--steam)', fontSize:13}}>Aucune commande sur cette période.</div>
+                ) : (
+                  <div className="card" style={{overflow:'hidden'}}>
+                    <table style={{width:'100%', borderCollapse:'collapse', fontSize:13}}>
+                      <thead>
+                        <tr style={{background:'var(--paper-2)', textAlign:'left'}}>
+                          <th style={th}>Date</th>
+                          <th style={th}>Ticket</th>
+                          <th style={th}>Client</th>
+                          <th style={th}>Repasseur</th>
+                          <th style={th}>Articles</th>
+                          <th style={th}>Montant</th>
+                          <th style={th}>Statut</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {triees.map(r => (
+                          <tr key={r.id} style={{borderTop:'1px solid var(--line)'}}>
+                            <td style={td}>{fmtDate(r.date)}</td>
+                            <td style={{...td}} className="mono">{r.ticketSuffix ? `#${r.ticketSuffix}` : '—'}</td>
+                            <td style={td}>{r.clientNom || '—'}</td>
+                            <td style={td}>{getEmpNom(r.employeId || 'inconnu')}</td>
+                            <td style={{...td, fontSize:12}}>{r.detail || '—'}</td>
+                            <td style={{...td, fontWeight:600}} className="mono">{fmtGNF(r.montant)}</td>
+                            <td style={td}>{r.statutPaiement==='paye' ? <span className="tag" style={{background:'var(--pine-light)', color:'var(--pine)'}}>Payé</span> : <span className="tag" style={{background:'var(--warn-light)', color:'var(--warn)'}}>Non payé</span>}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+        </div>
+      )}
 
       {/* BILAN REPASSEURS */}
       {(onglet === 'repasseurs' || onglet === 'tout') && (
