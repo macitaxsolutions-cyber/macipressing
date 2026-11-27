@@ -10,7 +10,7 @@
 <title>Maci Pressing — Gestion</title>
 <!-- Numéro de version de la page : à changer à chaque déploiement pour que les appareils restés ouverts
      en continu (tablettes de caisse) détectent la mise à jour et se rechargent tout seuls. -->
-<meta name="app-version" content="2026-11-27-1">
+<meta name="app-version" content="2026-11-27-5">
 <!-- PWA -->
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#2D4A3E">
@@ -25,7 +25,7 @@
   // téléphone ouvert ponctuellement récupère une version plus fraîche. On vérifie donc régulièrement, en
   // relisant directement index.html sur le serveur, si le numéro de version a changé — et si oui, on
   // recharge la page pour appliquer la nouvelle version.
-  const APP_VERSION_ACTUELLE = '2026-11-27-1';
+  const APP_VERSION_ACTUELLE = '2026-11-27-5';
   let dejaRecharge = false;
   // Une mise à jour ne doit JAMAIS recharger la page pendant qu'un caissier a l'écran ouvert et actif :
   // s'il est en train de saisir une commande (données pas encore enregistrées, donc pas encore dans la
@@ -900,6 +900,10 @@ function subscribeToDB(key, callback){
    de la corbeille (30 jours, suppressions seulement) ou d'un appareil resté hors ligne par hasard. */
 
 const BACKUPS_KEY = 'pressing-backups';
+// Corbeille des sauvegardes automatiques (demande du 27/11/2026) : une sauvegarde quotidienne de plus de 7
+// jours n'est plus supprimée directement — elle est déplacée ici, récupérable encore 30 jours (même logique
+// que la Corbeille des commandes/clients/etc.), avant destruction définitive par purgerCorbeilleSauvegardes().
+const BACKUPS_CORBEILLE_KEY = 'pressing-backups-corbeille';
 
 // Crée un instantané complet de la base en ligne sous la clé donnée, SAUF si cette clé contient déjà une
 // sauvegarde (transaction : abandon silencieux dans ce cas — jamais d'écrasement d'une sauvegarde existante).
@@ -922,20 +926,77 @@ async function creerSauvegarde(cle, declencheur){
   }
 }
 
-// Supprime les sauvegardes AUTOMATIQUES (clé = une date AAAA-MM-JJ) de plus de 30 jours, pour ne pas faire
-// grossir la base indéfiniment. Les sauvegardes MANUELLES ("manuel-…") et celles de sécurité créées juste
-// avant une restauration ("securite-…") ne sont jamais supprimées automatiquement : elles ont été créées
+// Déplace les sauvegardes AUTOMATIQUES (clé = une date AAAA-MM-JJ) de plus de 7 jours vers la Corbeille des
+// sauvegardes (pressing-backups-corbeille) au lieu de les supprimer directement, pour ne pas faire grossir
+// la base indéfiniment tout en gardant un filet de sécurité (demande du 27/11/2026 : une semaine dans la
+// liste principale, puis encore 30 jours récupérables dans la corbeille avant destruction définitive — voir
+// purgerCorbeilleSauvegardes()). Les sauvegardes MANUELLES ("manuel-…") et celles de sécurité créées juste
+// avant une restauration ("securite-…") ne sont jamais déplacées automatiquement : elles ont été créées
 // volontairement et restent jusqu'à suppression manuelle par le gérant dans le centre de diagnostic.
 async function purgerVieillesSauvegardesAuto(){
   try{
     const snapshot = await firebaseDB.ref(BACKUPS_KEY).get();
     if(!snapshot.exists()) return;
     const toutes = snapshot.val() || {};
-    const cutoff = new Date(); cutoff.setDate(cutoff.getDate() - 30);
+    const cutoff = new Date(); cutoff.setDate(cutoff.getDate() - 7);
     const cutoffStr = cutoff.toISOString().slice(0,10);
-    const aSupprimer = Object.keys(toutes).filter(cle => /^\d{4}-\d{2}-\d{2}$/.test(cle) && cle < cutoffStr);
-    await Promise.all(aSupprimer.map(cle => firebaseDB.ref(`${BACKUPS_KEY}/${cle}`).remove()));
-  }catch(e){ console.error('Erreur purge des vieilles sauvegardes', e); }
+    const aDeplacer = Object.keys(toutes).filter(cle => /^\d{4}-\d{2}-\d{2}$/.test(cle) && cle < cutoffStr);
+    await Promise.all(aDeplacer.map(async cle => {
+      const contenu = toutes[cle];
+      await firebaseDB.ref(`${BACKUPS_CORBEILLE_KEY}/${cle}`).set({ ...contenu, dateSuppression: new Date().toISOString() });
+      await firebaseDB.ref(`${BACKUPS_KEY}/${cle}`).remove();
+    }));
+  }catch(e){ console.error('Erreur déplacement des vieilles sauvegardes vers la corbeille', e); }
+}
+
+// Détruit DÉFINITIVEMENT les sauvegardes de la corbeille (pressing-backups-corbeille) déposées il y a plus
+// de 30 jours — même règle de rétention que la Corbeille des commandes/clients/etc. Appelée automatiquement
+// à chaque sauvegarde automatique quotidienne, et manuellement via « Supprimer définitivement ».
+async function purgerCorbeilleSauvegardes(){
+  try{
+    const snapshot = await firebaseDB.ref(BACKUPS_CORBEILLE_KEY).get();
+    if(!snapshot.exists()) return;
+    const toutes = snapshot.val() || {};
+    const cutoff = Date.now() - 30*24*60*60*1000;
+    const aSupprimer = Object.keys(toutes).filter(cle => {
+      const d = toutes[cle] && toutes[cle].dateSuppression;
+      return d && new Date(d).getTime() < cutoff;
+    });
+    await Promise.all(aSupprimer.map(cle => firebaseDB.ref(`${BACKUPS_CORBEILLE_KEY}/${cle}`).remove()));
+  }catch(e){ console.error('Erreur purge de la corbeille des sauvegardes', e); }
+}
+
+// Remet une sauvegarde de la corbeille dans la liste principale (pour pouvoir la restaurer normalement via
+// restaurerSauvegarde, qui ne lit que BACKUPS_KEY) — n'écrase jamais une sauvegarde déjà présente sous la
+// même clé dans la liste principale.
+async function restaurerDepuisCorbeilleSauvegarde(cle){
+  try{
+    const snap = await firebaseDB.ref(`${BACKUPS_CORBEILLE_KEY}/${cle}`).get();
+    if(!snap.exists()) return { ok:false, raison:'Introuvable dans la corbeille des sauvegardes.' };
+    const { dateSuppression, ...contenu } = snap.val() || {};
+    const result = await firebaseDB.ref(`${BACKUPS_KEY}/${cle}`).transaction((current) => {
+      if(current) return; // annule : une sauvegarde existe déjà sous cette clé, on ne l'écrase pas
+      return contenu;
+    });
+    if(!result || !result.committed) return { ok:false, raison:'Une sauvegarde existe déjà sous cette date dans la liste principale.' };
+    await firebaseDB.ref(`${BACKUPS_CORBEILLE_KEY}/${cle}`).remove();
+    return { ok:true };
+  }catch(e){
+    console.error('Erreur restauration depuis la corbeille des sauvegardes', e);
+    return { ok:false, raison:'Erreur technique — réessayez.' };
+  }
+}
+
+// Supprime définitivement UNE sauvegarde de la corbeille, sans attendre les 30 jours (action manuelle,
+// irréversible).
+async function supprimerDefinitivementSauvegardeCorbeille(cle){
+  try{
+    await firebaseDB.ref(`${BACKUPS_CORBEILLE_KEY}/${cle}`).remove();
+    return { ok:true };
+  }catch(e){
+    console.error('Erreur suppression définitive sauvegarde corbeille', e);
+    return { ok:false };
+  }
 }
 
 // Remplace le contenu de la base en direct par celui d'une sauvegarde choisie. Avant toute chose, crée
@@ -1498,7 +1559,7 @@ function App(){
                 const hier = new Date(); hier.setDate(hier.getDate() - 1);
                 const hierStr = hier.toISOString().slice(0,10);
                 const res = await creerSauvegarde(hierStr, 'auto-minuit');
-                if(res.ok) purgerVieillesSauvegardesAuto();
+                if(res.ok){ await purgerVieillesSauvegardesAuto(); purgerCorbeilleSauvegardes(); }
               })();
             }
             if(unsubscribeDB) return; // déjà abonné, pas besoin de le refaire
@@ -2683,17 +2744,23 @@ function tailleLisible(objetOuTexte){
 // Vérifications automatiques sur l'état actuel de la base — chacune renvoie { ok, titre, detail }. Pensé pour
 // détecter tôt les mêmes familles de problèmes que les incidents déjà vécus (révision manquante, appareil avec
 // des changements en attente non résolus, doublons) plutôt que d'attendre qu'un utilisateur les remarque.
+// Chaque diagnostic porte maintenant un "code" (pour rattacher un bouton de résolution précis côté
+// DiagnosticView) et, quand il échoue, une "solution" en texte clair expliquant QUOI FAIRE concrètement —
+// demande du 27/11/2026 : le Centre de diagnostic ne doit pas se contenter de signaler un problème, il doit
+// dire comment le résoudre, avec un bouton d'action à chaque fois qu'une correction peut se faire sans risque.
 function calculerDiagnostics(db){
   const resultats = [];
 
   resultats.push(typeof db._rev === 'number'
-    ? { ok:true, titre:'Numéro de révision', detail:`Révision actuelle : ${db._rev}` }
-    : { ok:false, titre:'Numéro de révision', detail:'Aucun numéro de révision trouvé — la protection anti-écrasement pourrait ne pas fonctionner.' });
+    ? { ok:true, code:'revision', titre:'Numéro de révision', detail:`Révision actuelle : ${db._rev}` }
+    : { ok:false, code:'revision', titre:'Numéro de révision', detail:'Aucun numéro de révision trouvé — la protection anti-écrasement pourrait ne pas fonctionner.',
+        solution:'Créez une sauvegarde manuelle maintenant (bouton « Sauvegarder maintenant » ci-dessous) pour sécuriser l\'état actuel, puis contactez Claude avant de continuer — ceci ne devrait arriver que sur une base toute neuve.' });
 
   const sites = db.sites || [];
   resultats.push(sites.length > 0
-    ? { ok:true, titre:'Pressings', detail:`${sites.length} pressing(s) trouvé(s).` }
-    : { ok:false, titre:'Pressings', detail:'Aucun pressing trouvé dans la base.' });
+    ? { ok:true, code:'pressings', titre:'Pressings', detail:`${sites.length} pressing(s) trouvé(s).` }
+    : { ok:false, code:'pressings', titre:'Pressings', detail:'Aucun pressing trouvé dans la base.',
+        solution:'Ne touchez à rien d\'autre. Restaurez la sauvegarde la plus récente dans la section « Sauvegardes » ci-dessous, ou contactez Claude immédiatement si aucune sauvegarde ne convient.' });
 
   let idsManquants = 0, doublonsClients = 0, commandesOrphelines = 0;
   sites.forEach(site => {
@@ -2707,26 +2774,31 @@ function calculerDiagnostics(db){
     });
   });
   resultats.push(idsManquants === 0
-    ? { ok:true, titre:'Identifiants des pressings', detail:'Tous les pressings ont un identifiant.' }
-    : { ok:false, titre:'Identifiants des pressings', detail:`${idsManquants} pressing(s) sans identifiant — à signaler à Claude.` });
+    ? { ok:true, code:'ids-pressings', titre:'Identifiants des pressings', detail:'Tous les pressings ont un identifiant.' }
+    : { ok:false, code:'ids-pressings', titre:'Identifiants des pressings', detail:`${idsManquants} pressing(s) sans identifiant.`,
+        solution:'Ne modifiez pas ce pressing en attendant. Contactez Claude avec une copie d\'écran de ce message — une correction manuelle du fichier est nécessaire.' });
   resultats.push(doublonsClients === 0
-    ? { ok:true, titre:'Doublons de clients', detail:'Aucun identifiant client dupliqué détecté.' }
-    : { ok:false, titre:'Doublons de clients', detail:`${doublonsClients} identifiant(s) client dupliqué(s) détecté(s) — à signaler à Claude.` });
+    ? { ok:true, code:'doublons-clients', titre:'Doublons de clients', detail:'Aucun identifiant client dupliqué détecté.' }
+    : { ok:false, code:'doublons-clients', titre:'Doublons de clients', detail:`${doublonsClients} identifiant(s) client dupliqué(s) détecté(s).`,
+        solution:'Deux fiches client partagent le même identifiant interne — risque de mélanger leurs historiques si on les modifie à l\'aveugle. Créez d\'abord une sauvegarde manuelle ci-dessous, puis contactez Claude avec la date/heure de cette sauvegarde pour une correction sûre.' });
   resultats.push(commandesOrphelines === 0
-    ? { ok:true, titre:'Commandes orphelines', detail:'Chaque commande est bien liée à un client existant.' }
-    : { ok:false, titre:'Commandes orphelines', detail:`${commandesOrphelines} commande(s) liée(s) à un client introuvable (souvent sans conséquence si le client a été fusionné/supprimé).` });
+    ? { ok:true, code:'commandes-orphelines', titre:'Commandes orphelines', detail:'Chaque commande est bien liée à un client existant.' }
+    : { ok:false, code:'commandes-orphelines', titre:'Commandes orphelines', detail:`${commandesOrphelines} commande(s) liée(s) à un client introuvable.`,
+        solution:'Souvent sans conséquence (le client a été fusionné ou supprimé depuis) — ces commandes restent consultables mais afficheront « Client inconnu ». Si une commande récente affiche un client manquant par erreur, contactez Claude en précisant son numéro de ticket.' });
 
   let conflitEnAttente = null;
   try{ conflitEnAttente = localStorage.getItem('maci-offline-db-conflit'); }catch(e){}
   resultats.push(!conflitEnAttente
-    ? { ok:true, titre:'Conflit de synchronisation', detail:'Aucun conflit mis de côté sur cet appareil.' }
-    : { ok:false, titre:'Conflit de synchronisation', detail:'Une sauvegarde locale a été mise de côté après un conflit sur CET appareil — à vérifier avec Claude avant de l\'ignorer.' });
+    ? { ok:true, code:'conflit-sync', titre:'Conflit de synchronisation', detail:'Aucun conflit mis de côté sur cet appareil.' }
+    : { ok:false, code:'conflit-sync', titre:'Conflit de synchronisation', detail:'Une sauvegarde locale a été mise de côté après un conflit sur CET appareil.',
+        solution:'Les données en ligne actuelles sont déjà à jour (ce conflit n\'a rien bloqué) — ce qui a été mis de côté, c\'est une tentative d\'envoi de CET appareil qui n\'a pas pu être fusionnée automatiquement. Téléchargez-la ci-dessous pour vérifier si elle contenait une modification importante à ressaisir, puis effacez-la une fois vérifiée.' });
 
   let horsLigneDepuis = null;
   try{ horsLigneDepuis = localStorage.getItem('maci-offline-depuis'); }catch(e){}
   resultats.push(!horsLigneDepuis
-    ? { ok:true, titre:'Données en attente sur cet appareil', detail:'Aucune modification en attente d\'envoi sur cet appareil.' }
-    : { ok:false, titre:'Données en attente sur cet appareil', detail:`Des modifications locales sont en attente depuis le ${new Date(Number(horsLigneDepuis)).toLocaleString('fr-FR')}.` });
+    ? { ok:true, code:'donnees-attente', titre:'Données en attente sur cet appareil', detail:'Aucune modification en attente d\'envoi sur cet appareil.' }
+    : { ok:false, code:'donnees-attente', titre:'Données en attente sur cet appareil', detail:`Des modifications locales sont en attente depuis le ${new Date(Number(horsLigneDepuis)).toLocaleString('fr-FR')}.`,
+        solution:'Normalement envoyé automatiquement dès que la connexion est bonne. Si ce message persiste, vérifiez votre connexion internet puis rechargez l\'application (bouton ci-dessous) pour relancer l\'envoi.' });
 
   return resultats;
 }
@@ -2737,6 +2809,9 @@ function DiagnosticView({ db, setDb, isOnline, pendingSync }){
   const [actionEnCours, setActionEnCours] = useState(''); // '' | 'creation' | `restauration-${cle}` | `telechargement-${cle}`
   const [message, setMessage] = useState(null); // { ok, texte }
   const [sauvegardeARestaurer, setSauvegardeARestaurer] = useState(null); // { cle, heure, declencheur }
+  const [sauvegardesCorbeille, setSauvegardesCorbeille] = useState(null); // null = en cours de chargement
+  const [corbeilleARestaurer, setCorbeilleARestaurer] = useState(null); // { cle, heure, declencheur }
+  const [corbeilleASupprimer, setCorbeilleASupprimer] = useState(null); // { cle, heure, declencheur }
   const [manquantCaisseOuvert, setManquantCaisseOuvert] = useState(false);
   const [manquantDate, setManquantDate] = useState(todayISO());
   const [manquantMontant, setManquantMontant] = useState('');
@@ -2784,8 +2859,77 @@ function DiagnosticView({ db, setDb, isOnline, pendingSync }){
 
   useEffect(() => { chargerSauvegardes(); }, [chargerSauvegardes]);
 
-  const diagnostics = useMemo(() => calculerDiagnostics(db), [db]);
+  const chargerCorbeilleSauvegardes = useCallback(async () => {
+    try{
+      const snapshot = await firebaseDB.ref(BACKUPS_CORBEILLE_KEY).get();
+      const toutes = snapshot.exists() ? snapshot.val() : {};
+      const liste = Object.entries(toutes).map(([cle, val]) => ({
+        cle,
+        heure: val && val.heure,
+        declencheur: val && val.declencheur,
+        taille: val && val.db ? tailleLisible(val.db) : '—',
+        dateSuppression: val && val.dateSuppression,
+      })).sort((a,b) => (b.dateSuppression||'').localeCompare(a.dateSuppression||''));
+      setSauvegardesCorbeille(liste);
+    }catch(e){
+      console.error('Erreur chargement corbeille des sauvegardes', e);
+      setSauvegardesCorbeille([]);
+    }
+  }, []);
+
+  useEffect(() => { chargerCorbeilleSauvegardes(); }, [chargerCorbeilleSauvegardes]);
+
+  async function confirmerRestaurationCorbeille(){
+    const s = corbeilleARestaurer;
+    if(!s) return;
+    setCorbeilleARestaurer(null);
+    setActionEnCours(`restauration-corbeille-${s.cle}`);
+    setMessage(null);
+    const res = await restaurerDepuisCorbeilleSauvegarde(s.cle);
+    setActionEnCours('');
+    if(res.ok){
+      setMessage({ ok:true, texte:`Sauvegarde du ${s.cle} remise dans la liste principale — vous pouvez maintenant la restaurer normalement.` });
+      chargerSauvegardes();
+      chargerCorbeilleSauvegardes();
+    } else {
+      setMessage({ ok:false, texte: res.raison || 'Échec — rien n\'a été modifié.' });
+    }
+  }
+
+  async function confirmerSuppressionCorbeille(){
+    const s = corbeilleASupprimer;
+    if(!s) return;
+    setCorbeilleASupprimer(null);
+    setActionEnCours(`suppression-corbeille-${s.cle}`);
+    const res = await supprimerDefinitivementSauvegardeCorbeille(s.cle);
+    setActionEnCours('');
+    if(res.ok){ setMessage({ ok:true, texte:'Sauvegarde supprimée définitivement.' }); chargerCorbeilleSauvegardes(); }
+    else setMessage({ ok:false, texte:'La suppression a échoué — réessayez.' });
+  }
+
+  // Les diagnostics liés au localStorage (conflit, données en attente) ne dépendent pas de `db` — ce compteur
+  // force un nouveau calcul juste après qu'un bouton de résolution ci-dessous ait modifié le localStorage.
+  const [diagTick, setDiagTick] = useState(0);
+  const diagnostics = useMemo(() => calculerDiagnostics(db), [db, diagTick]);
   const problemes = diagnostics.filter(d => !d.ok);
+
+  // ===== Actions de résolution (Centre de SOLUTIONS, demande du 27/11/2026) =====
+  function telechargerBrouillonConflit(){
+    try{
+      const brut = localStorage.getItem('maci-offline-db-conflit');
+      if(!brut) return;
+      const blob = new Blob([brut], { type: 'application/json;charset=utf-8;' });
+      declencherTelechargement(blob, `maci-pressing-brouillon-conflit-${new Date().toISOString().replace(/[:.]/g,'-')}.json`);
+    }catch(e){ console.error('Erreur téléchargement brouillon conflit', e); }
+  }
+  function effacerConflit(){
+    try{ localStorage.removeItem('maci-offline-db-conflit'); }catch(e){}
+    setDiagTick(t=>t+1);
+    setMessage({ ok:true, texte:'Le brouillon mis de côté a été effacé sur cet appareil.' });
+  }
+  function rechargerAppMaintenant(){
+    window.location.reload();
+  }
 
   async function creerMaintenant(){
     setActionEnCours('creation');
@@ -2795,6 +2939,19 @@ function DiagnosticView({ db, setDb, isOnline, pendingSync }){
     setActionEnCours('');
     if(res.ok){ setMessage({ ok:true, texte:'Sauvegarde créée avec succès.' }); chargerSauvegardes(); }
     else setMessage({ ok:false, texte:'La sauvegarde a échoué — vérifiez la connexion et réessayez.' });
+  }
+
+  // Déplace tout de suite les sauvegardes de +7 jours vers la corbeille, sans attendre le prochain passage
+  // automatique (demande du 27/11/2026) — manuel, pour un effet immédiat.
+  async function purgerMaintenant(){
+    setActionEnCours('purge');
+    setMessage(null);
+    await purgerVieillesSauvegardesAuto();
+    await purgerCorbeilleSauvegardes();
+    setActionEnCours('');
+    setMessage({ ok:true, texte:'Les sauvegardes de plus de 7 jours ont été déplacées vers la corbeille des sauvegardes (voir plus bas).' });
+    chargerSauvegardes();
+    chargerCorbeilleSauvegardes();
   }
 
   async function telecharger(s){
@@ -3052,9 +3209,35 @@ function DiagnosticView({ db, setDb, isOnline, pendingSync }){
           {diagnostics.map((d,i) => (
             <div key={i} style={{display:'flex', alignItems:'flex-start', gap:10, padding:'8px 10px', borderRadius:8, background: d.ok ? 'transparent' : 'var(--danger-light)'}}>
               <Icon name={d.ok ? 'check' : 'alert'} size={16} style={{color: d.ok ? 'var(--pine)' : 'var(--danger)', marginTop:2, flexShrink:0}} />
-              <div>
+              <div style={{flex:1}}>
                 <div style={{fontSize:13.5, fontWeight:600, color:'var(--ink)'}}>{d.titre}</div>
                 <div style={{fontSize:12.5, color:'var(--steam)'}}>{d.detail}</div>
+                {!d.ok && d.solution && (
+                  <div style={{fontSize:12.5, color:'var(--ink)', marginTop:6, paddingTop:6, borderTop:'1px dashed var(--line-strong)', lineHeight:1.5}}>
+                    <strong style={{color:'var(--pine)'}}>💡 Comment résoudre : </strong>{d.solution}
+                  </div>
+                )}
+                {!d.ok && d.code === 'conflit-sync' && (
+                  <div style={{display:'flex', gap:8, flexWrap:'wrap', marginTop:8}}>
+                    <button className="btn btn-sm" onClick={telechargerBrouillonConflit}>⬇ Télécharger le brouillon</button>
+                    <button className="btn btn-sm btn-ghost" style={{color:'var(--danger)'}} onClick={effacerConflit}>✓ Marquer comme vérifié (effacer)</button>
+                  </div>
+                )}
+                {!d.ok && d.code === 'donnees-attente' && (
+                  <div style={{display:'flex', gap:8, flexWrap:'wrap', marginTop:8}}>
+                    <button className="btn btn-sm" onClick={rechargerAppMaintenant}>↻ Recharger l'application maintenant</button>
+                  </div>
+                )}
+                {!d.ok && (d.code === 'revision' || d.code === 'doublons-clients') && (
+                  <div style={{display:'flex', gap:8, flexWrap:'wrap', marginTop:8}}>
+                    <button className="btn btn-sm" disabled={actionEnCours==='creation'} onClick={creerMaintenant}>
+                      {actionEnCours==='creation' ? 'Création…' : '💾 Sauvegarder maintenant par précaution'}
+                    </button>
+                  </div>
+                )}
+                {!d.ok && d.code === 'pressings' && (
+                  <div style={{fontSize:12, color:'var(--steam)', marginTop:6}}>↓ Voir la section « Sauvegardes » plus bas sur cette page.</div>
+                )}
               </div>
             </div>
           ))}
@@ -3356,9 +3539,14 @@ function DiagnosticView({ db, setDb, isOnline, pendingSync }){
       <div className="card" style={{padding:'1.1rem 1.25rem'}}>
         <div style={{display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:4, flexWrap:'wrap', gap:10}}>
           <h2 style={{margin:0, fontSize:16, color:'var(--pine)'}}>Sauvegardes</h2>
-          <button className="btn btn-sm" disabled={actionEnCours==='creation'} onClick={creerMaintenant}>
-            {actionEnCours==='creation' ? 'Création…' : '💾 Sauvegarder maintenant'}
-          </button>
+          <div style={{display:'flex', gap:8, flexWrap:'wrap'}}>
+            <button className="btn btn-sm btn-ghost" disabled={!!actionEnCours} onClick={purgerMaintenant}>
+              {actionEnCours==='purge' ? 'Déplacement…' : '🗑️ Déplacer les +7 jours vers la corbeille'}
+            </button>
+            <button className="btn btn-sm" disabled={actionEnCours==='creation'} onClick={creerMaintenant}>
+              {actionEnCours==='creation' ? 'Création…' : '💾 Sauvegarder maintenant'}
+            </button>
+          </div>
         </div>
         <p style={{fontSize:12.5, color:'var(--steam)', marginTop:0, marginBottom:14, lineHeight:1.5}}>
           Une sauvegarde complète est créée automatiquement chaque jour (gardée 30 jours). Vous pouvez aussi en créer une
@@ -3411,6 +3599,81 @@ function DiagnosticView({ db, setDb, isOnline, pendingSync }){
           </div>
         )}
       </div>
+
+      <div className="card" style={{padding:'1.1rem 1.25rem', marginTop:16}}>
+        <h2 style={{margin:'0 0 4px', fontSize:16, color:'var(--pine)'}}>🗑️ Corbeille des sauvegardes</h2>
+        <p style={{fontSize:12.5, color:'var(--steam)', marginTop:0, marginBottom:14, lineHeight:1.5}}>
+          Les sauvegardes automatiques de plus de 7 jours atterrissent ici au lieu d'être supprimées tout de suite —
+          encore récupérables 30 jours (même règle que la Corbeille des commandes/clients), puis détruites définitivement.
+        </p>
+        {sauvegardesCorbeille === null ? (
+          <p style={{color:'var(--steam)', fontSize:13.5}}>Chargement…</p>
+        ) : sauvegardesCorbeille.length === 0 ? (
+          <p style={{color:'var(--steam)', fontSize:13.5}}>La corbeille des sauvegardes est vide.</p>
+        ) : (
+          <div style={{overflow:'auto'}}>
+            <table style={{width:'100%', borderCollapse:'collapse', fontSize:13.5}}>
+              <thead>
+                <tr style={{background:'var(--paper-2)', textAlign:'left'}}>
+                  <th style={th}>Créée le</th>
+                  <th style={th}>Origine</th>
+                  <th style={th}>Taille</th>
+                  <th style={th}>Destruction définitive</th>
+                  <th style={th}>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sauvegardesCorbeille.map(s => {
+                  const destructionLe = s.dateSuppression ? new Date(s.dateSuppression).getTime() + 30*24*60*60*1000 : null;
+                  const joursRestants = destructionLe ? Math.max(0, Math.ceil((destructionLe - Date.now()) / 86400000)) : null;
+                  return (
+                    <tr key={s.cle} style={{borderTop:'1px solid var(--line)'}}>
+                      <td style={td}>{s.heure ? new Date(s.heure).toLocaleString('fr-FR') : s.cle}</td>
+                      <td style={td}>{labelDeclencheur(s.declencheur)}</td>
+                      <td style={td}>{s.taille}</td>
+                      <td style={{...td, color: joursRestants !== null && joursRestants <= 5 ? 'var(--danger)' : 'var(--steam)'}}>
+                        {joursRestants !== null ? `dans ${joursRestants} jour${joursRestants>1?'s':''}` : '—'}
+                      </td>
+                      <td style={td}>
+                        <div style={{display:'flex', gap:8, flexWrap:'wrap'}}>
+                          <button className="btn btn-sm" disabled={!!actionEnCours} onClick={()=>setCorbeilleARestaurer(s)}>
+                            {actionEnCours===`restauration-corbeille-${s.cle}` ? '…' : '↩️ Remettre dans la liste'}
+                          </button>
+                          <button className="btn btn-sm btn-ghost" style={{color:'var(--danger)'}} disabled={!!actionEnCours} onClick={()=>setCorbeilleASupprimer(s)}>
+                            {actionEnCours===`suppression-corbeille-${s.cle}` ? '…' : 'Supprimer définitivement'}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {corbeilleARestaurer && (
+        <ConfirmDelete
+          db={db}
+          title="Remettre cette sauvegarde dans la liste principale ?"
+          actionLabel="Remettre dans la liste"
+          message={`La sauvegarde du ${corbeilleARestaurer.heure ? new Date(corbeilleARestaurer.heure).toLocaleString('fr-FR') : corbeilleARestaurer.cle} sera remise dans la liste « Sauvegardes » ci-dessus, d'où vous pourrez la restaurer normalement.`}
+          onConfirm={confirmerRestaurationCorbeille}
+          onCancel={()=>setCorbeilleARestaurer(null)}
+        />
+      )}
+
+      {corbeilleASupprimer && (
+        <ConfirmDelete
+          db={db}
+          title="Supprimer définitivement cette sauvegarde ?"
+          actionLabel="Supprimer définitivement"
+          message={`La sauvegarde du ${corbeilleASupprimer.heure ? new Date(corbeilleASupprimer.heure).toLocaleString('fr-FR') : corbeilleASupprimer.cle} sera détruite immédiatement, sans attendre les 30 jours — action irréversible.`}
+          onConfirm={confirmerSuppressionCorbeille}
+          onCancel={()=>setCorbeilleASupprimer(null)}
+        />
+      )}
 
       {sauvegardeARestaurer && (
         <ConfirmDelete
