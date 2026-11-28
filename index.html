@@ -10,7 +10,7 @@
 <title>Maci Pressing — Gestion</title>
 <!-- Numéro de version de la page : à changer à chaque déploiement pour que les appareils restés ouverts
      en continu (tablettes de caisse) détectent la mise à jour et se rechargent tout seuls. -->
-<meta name="app-version" content="2026-11-27-5">
+<meta name="app-version" content="2026-11-28-1">
 <!-- PWA -->
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#2D4A3E">
@@ -25,7 +25,7 @@
   // téléphone ouvert ponctuellement récupère une version plus fraîche. On vérifie donc régulièrement, en
   // relisant directement index.html sur le serveur, si le numéro de version a changé — et si oui, on
   // recharge la page pour appliquer la nouvelle version.
-  const APP_VERSION_ACTUELLE = '2026-11-27-5';
+  const APP_VERSION_ACTUELLE = '2026-11-28-1';
   let dejaRecharge = false;
   // Une mise à jour ne doit JAMAIS recharger la page pendant qu'un caissier a l'écran ouvert et actif :
   // s'il est en train de saisir une commande (données pas encore enregistrées, donc pas encore dans la
@@ -9837,11 +9837,28 @@ function CommandesView({ site, updateSite, editable, employeId, db }){
                         <button className="btn btn-ghost btn-sm" style={{color:'var(--danger)'}} onClick={()=>setConfirmDeleteCmd(cmd)}><Icon name="trash" size={13}/></button>
                       )}
                       {editable && client && client.tel && (
+                        // Message basé sur le VRAI statut de la commande (demande du 28/11/2026) : on ne dit
+                        // plus « commande prête » si elle ne l'est pas réellement — tant que c'est « Reçu »
+                        // ou « En cours », on envoie le reçu (détail des articles) à la place.
                         <button className="btn btn-sm" style={{background:'#25D366', color:'white', borderColor:'#25D366', padding:'6px 10px'}}
                           onClick={()=>{
                             const tel = client.tel.replace(/\D/g,'');
                             const solde = total - (Number(cmd.acompte)||0);
-                            const msg = encodeURIComponent(`Bonjour ${client.nom}, votre commande ${cmd.numero} chez ${site.nom} est prete.${solde>0?` Solde a regler : ${fmtGNF(solde)}.`:' Entierement payee.'} Merci !`);
+                            const totalArticles = cmd.lignes.reduce((s,l)=>s+l.qte,0);
+                            const detailArticles = cmd.lignes.map(l => {
+                              const svc = site.services.find(s=>s.id===l.serviceId);
+                              return svc ? `${l.qte}x ${svc.nom}` : null;
+                            }).filter(Boolean).join(', ');
+                            const soldeTexte = solde>0 ? ` Solde a regler : ${fmtGNF(solde)}.` : ' Entierement payee.';
+                            let texte;
+                            if(cmd.statut === 'Prêt'){
+                              texte = `Bonjour ${client.nom}, votre commande ${cmd.numero} chez ${site.nom} est prete.${soldeTexte} Merci !`;
+                            } else if(cmd.statut === 'Récupéré'){
+                              texte = `Bonjour ${client.nom}, merci d'etre passe recuperer votre commande ${cmd.numero} chez ${site.nom} (${detailArticles} — ${totalArticles} article${totalArticles>1?'s':''}).${soldeTexte} A bientot !`;
+                            } else {
+                              texte = `Bonjour ${client.nom}, voici le recu de votre commande ${cmd.numero} chez ${site.nom} : ${detailArticles} — ${totalArticles} article${totalArticles>1?'s':''}.${soldeTexte} Merci !`;
+                            }
+                            const msg = encodeURIComponent(texte);
                             window.open(`https://wa.me/${tel}?text=${msg}`, '_blank');
                           }}>📱</button>
                       )}
@@ -11338,12 +11355,31 @@ function TicketModal({ cmd, site, onClose }){
   const solde = total - acompte;
   const caissier = cmd.caissierEmpId ? site.employes.find(e=>e.id===cmd.caissierEmpId) : null;
 
+  // Le message WhatsApp dépend maintenant du statut réel de la commande (demande du 28/11/2026) : on ne
+  // dit plus « prête à récupérer » tant que ce n'est pas vraiment le cas. Tant que c'est « Reçu » ou
+  // « En cours », on envoie le reçu (détail des articles, comme sur le ticket) plutôt qu'une fausse
+  // annonce de disponibilité.
   function ouvrirWhatsApp(){
     if(!client || !client.tel) return;
     const tel = client.tel.replace(/\D/g,'');
-    const msg = encodeURIComponent(
-      `Bonjour ${client.nom}, votre commande ${cmd.numero} chez ${site.nom} est prête à récupérer.\nTotal : ${fmtGNF(total)}${solde > 0 ? `\nSolde restant : ${fmtGNF(solde)}` : ' (Payé)'}\nMerci !`
-    );
+    const totalArticles = cmd.lignes.reduce((s,l)=>s+l.qte,0);
+    const detailArticles = cmd.lignes.map(l => {
+      const svc = site.services.find(s=>s.id===l.serviceId);
+      return svc ? `${l.qte}x ${svc.nom}` : null;
+    }).filter(Boolean).join(', ');
+    const soldeTexte = solde > 0 ? `\nSolde restant : ${fmtGNF(solde)}` : ' (Payé)';
+    const rdvTexte = cmd.dateRdvRecuperation ? `\nRDV récupération : ${fmtDate(cmd.dateRdvRecuperation)}${cmd.heureRdvRecuperation ? ` à ${cmd.heureRdvRecuperation}` : ''}` : '';
+
+    let texte;
+    if(cmd.statut === 'Prêt'){
+      texte = `Bonjour ${client.nom}, votre commande ${cmd.numero} chez ${site.nom} est prête à récupérer.\nTotal : ${fmtGNF(total)}${soldeTexte}\nMerci !`;
+    } else if(cmd.statut === 'Récupéré'){
+      texte = `Bonjour ${client.nom}, merci d'être passé récupérer votre commande ${cmd.numero} chez ${site.nom} (${detailArticles} — ${totalArticles} article${totalArticles>1?'s':''}).\nTotal : ${fmtGNF(total)}${soldeTexte}\nÀ bientôt !`;
+    } else {
+      // Statut 'Reçu' ou 'En cours' : pas encore prêt — on envoie le reçu, jamais un message de disponibilité.
+      texte = `Bonjour ${client.nom}, voici le reçu de votre commande ${cmd.numero} chez ${site.nom} :\n${detailArticles} — ${totalArticles} article${totalArticles>1?'s':''}\nTotal : ${fmtGNF(total)}${soldeTexte}${rdvTexte}\nMerci !`;
+    }
+    const msg = encodeURIComponent(texte);
     window.open(`https://wa.me/${tel}?text=${msg}`, '_blank');
   }
 
