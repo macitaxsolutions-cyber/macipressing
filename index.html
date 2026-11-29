@@ -10,7 +10,7 @@
 <title>Maci Pressing — Gestion</title>
 <!-- Numéro de version de la page : à changer à chaque déploiement pour que les appareils restés ouverts
      en continu (tablettes de caisse) détectent la mise à jour et se rechargent tout seuls. -->
-<meta name="app-version" content="2026-11-29-1">
+<meta name="app-version" content="2026-11-29-6">
 <!-- PWA -->
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#2D4A3E">
@@ -25,7 +25,7 @@
   // téléphone ouvert ponctuellement récupère une version plus fraîche. On vérifie donc régulièrement, en
   // relisant directement index.html sur le serveur, si le numéro de version a changé — et si oui, on
   // recharge la page pour appliquer la nouvelle version.
-  const APP_VERSION_ACTUELLE = '2026-11-29-1';
+  const APP_VERSION_ACTUELLE = '2026-11-29-6';
   let dejaRecharge = false;
   // Une mise à jour ne doit JAMAIS recharger la page pendant qu'un caissier a l'écran ouvert et actif :
   // s'il est en train de saisir une commande (données pas encore enregistrées, donc pas encore dans la
@@ -933,10 +933,13 @@ async function creerSauvegarde(cle, declencheur){
 // purgerCorbeilleSauvegardes()). Les sauvegardes MANUELLES ("manuel-…") et celles de sécurité créées juste
 // avant une restauration ("securite-…") ne sont jamais déplacées automatiquement : elles ont été créées
 // volontairement et restent jusqu'à suppression manuelle par le gérant dans le centre de diagnostic.
+// Renvoie { ok, deplacees, erreur } — "erreur" porte le message Firebase brut (ex: PERMISSION_DENIED si les
+// règles de sécurité n'autorisent pas encore l'écriture sur BACKUPS_CORBEILLE_KEY) pour que l'appelant
+// puisse enfin SIGNALER l'échec au gérant au lieu de le laisser invisible dans la seule console navigateur.
 async function purgerVieillesSauvegardesAuto(){
   try{
     const snapshot = await firebaseDB.ref(BACKUPS_KEY).get();
-    if(!snapshot.exists()) return;
+    if(!snapshot.exists()) return { ok:true, deplacees:0 };
     const toutes = snapshot.val() || {};
     const cutoff = new Date(); cutoff.setDate(cutoff.getDate() - 7);
     const cutoffStr = cutoff.toISOString().slice(0,10);
@@ -946,7 +949,11 @@ async function purgerVieillesSauvegardesAuto(){
       await firebaseDB.ref(`${BACKUPS_CORBEILLE_KEY}/${cle}`).set({ ...contenu, dateSuppression: new Date().toISOString() });
       await firebaseDB.ref(`${BACKUPS_KEY}/${cle}`).remove();
     }));
-  }catch(e){ console.error('Erreur déplacement des vieilles sauvegardes vers la corbeille', e); }
+    return { ok:true, deplacees: aDeplacer.length };
+  }catch(e){
+    console.error('Erreur déplacement des vieilles sauvegardes vers la corbeille', e);
+    return { ok:false, erreur: (e && e.message) || 'Erreur inconnue' };
+  }
 }
 
 // Détruit DÉFINITIVEMENT les sauvegardes de la corbeille (pressing-backups-corbeille) déposées il y a plus
@@ -955,7 +962,7 @@ async function purgerVieillesSauvegardesAuto(){
 async function purgerCorbeilleSauvegardes(){
   try{
     const snapshot = await firebaseDB.ref(BACKUPS_CORBEILLE_KEY).get();
-    if(!snapshot.exists()) return;
+    if(!snapshot.exists()) return { ok:true, supprimees:0 };
     const toutes = snapshot.val() || {};
     const cutoff = Date.now() - 30*24*60*60*1000;
     const aSupprimer = Object.keys(toutes).filter(cle => {
@@ -963,7 +970,11 @@ async function purgerCorbeilleSauvegardes(){
       return d && new Date(d).getTime() < cutoff;
     });
     await Promise.all(aSupprimer.map(cle => firebaseDB.ref(`${BACKUPS_CORBEILLE_KEY}/${cle}`).remove()));
-  }catch(e){ console.error('Erreur purge de la corbeille des sauvegardes', e); }
+    return { ok:true, supprimees: aSupprimer.length };
+  }catch(e){
+    console.error('Erreur purge de la corbeille des sauvegardes', e);
+    return { ok:false, erreur: (e && e.message) || 'Erreur inconnue' };
+  }
 }
 
 // Remet une sauvegarde de la corbeille dans la liste principale (pour pouvoir la restaurer normalement via
@@ -2333,7 +2344,11 @@ function RoleSelect({ db, setDb, annuaire, annuaireErreur, onSelect }){
   }
 
   return (
-    <div style={{minHeight:'100vh', display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', padding:'2rem'}}>
+    <div style={{minHeight:'100vh', display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', padding:'2rem',
+      // Dégradé vert sapin (demande du 29/11/2026, remplace le dégradé crème précédent) — propre à cet écran
+      // d'accueil (le reste de l'application garde le fond uni var(--paper) habituel). Le texte du logo et le
+      // sous-titre passent en clair pour rester lisibles sur ce fond foncé.
+      background:'linear-gradient(180deg, #1B3A36 0%, #2D5F58 100%)'}}>
       {updateNotice && (
         <div style={{background:'var(--pine-light)', color:'var(--pine)', borderRadius:10, padding:'12px 18px', marginBottom:20, fontSize:13.5, display:'flex', alignItems:'center', gap:14, maxWidth:480, textAlign:'left', border:'1px solid var(--pine)'}}>
           <Icon name="chart" size={18} style={{flexShrink:0}}/>
@@ -2346,9 +2361,9 @@ function RoleSelect({ db, setDb, annuaire, annuaireErreur, onSelect }){
       )}
       <div style={{textAlign:'center', marginBottom:'2.5rem'}}>
         <div style={{display:'flex', justifyContent:'center', marginBottom:16}}>
-          <Logo size={68} />
+          <Logo size={68} textColor="var(--white)" />
         </div>
-        <p className="mono" style={{color:'var(--steam)', fontSize:13, marginTop:6}}>
+        <p className="mono" style={{color:'rgba(246,242,232,0.75)', fontSize:13, marginTop:6}}>
           Gestion de pressing — choisissez votre espace
         </p>
       </div>
@@ -2813,6 +2828,15 @@ function DiagnosticView({ db, setDb, isOnline, pendingSync }){
   const [sauvegardesCorbeille, setSauvegardesCorbeille] = useState(null); // null = en cours de chargement
   const [corbeilleARestaurer, setCorbeilleARestaurer] = useState(null); // { cle, heure, declencheur }
   const [corbeilleASupprimer, setCorbeilleASupprimer] = useState(null); // { cle, heure, declencheur }
+  // Sélection multiple dans la Corbeille des sauvegardes (demande du 29/11/2026) : supprimer plusieurs
+  // sauvegardes d'un coup au lieu d'une par une.
+  const [selectionCorbeille, setSelectionCorbeille] = useState(() => new Set());
+  const [confirmSuppressionMultiple, setConfirmSuppressionMultiple] = useState(false);
+  // Dossier repliable (demande du 29/11/2026) : la corbeille des sauvegardes reste fermée par défaut — un
+  // clic l'ouvre pour voir le détail, et « Vider la corbeille » supprime tout d'un coup sans avoir à cocher
+  // chaque ligne.
+  const [corbeilleOuverte, setCorbeilleOuverte] = useState(false);
+  const [confirmViderCorbeille, setConfirmViderCorbeille] = useState(false);
   const [manquantCaisseOuvert, setManquantCaisseOuvert] = useState(false);
   const [manquantDate, setManquantDate] = useState(todayISO());
   const [manquantMontant, setManquantMontant] = useState('');
@@ -2886,8 +2910,11 @@ function DiagnosticView({ db, setDb, isOnline, pendingSync }){
   // « Déplacer les +7 jours vers la corbeille » reste disponible plus bas pour un déclenchement immédiat.
   useEffect(() => {
     (async () => {
-      await purgerVieillesSauvegardesAuto();
-      await purgerCorbeilleSauvegardes();
+      const res1 = await purgerVieillesSauvegardesAuto();
+      const res2 = await purgerCorbeilleSauvegardes();
+      if(!res1.ok || !res2.ok){
+        setMessage({ ok:false, texte:`Le ménage automatique des sauvegardes a échoué (${(res1.erreur||res2.erreur||'erreur inconnue')}). Si le message mentionne une permission refusée, les règles de sécurité Firebase doivent être mises à jour pour autoriser "pressing-backups-corbeille" — contactez Claude avec ce message.` });
+      }
       chargerSauvegardes();
       chargerCorbeilleSauvegardes();
     })();
@@ -2920,6 +2947,45 @@ function DiagnosticView({ db, setDb, isOnline, pendingSync }){
     setActionEnCours('');
     if(res.ok){ setMessage({ ok:true, texte:'Sauvegarde supprimée définitivement.' }); chargerCorbeilleSauvegardes(); }
     else setMessage({ ok:false, texte:'La suppression a échoué — réessayez.' });
+  }
+
+  function toggleSelectionCorbeille(cle){
+    setSelectionCorbeille(prev => {
+      const next = new Set(prev);
+      if(next.has(cle)) next.delete(cle); else next.add(cle);
+      return next;
+    });
+  }
+  function toggleToutCorbeille(){
+    setSelectionCorbeille(prev => {
+      const toutesLesCles = (sauvegardesCorbeille||[]).map(s=>s.cle);
+      return prev.size === toutesLesCles.length ? new Set() : new Set(toutesLesCles);
+    });
+  }
+  async function confirmerSuppressionMultipleCorbeille(){
+    const cles = [...selectionCorbeille];
+    setConfirmSuppressionMultiple(false);
+    setActionEnCours('suppression-corbeille-multiple');
+    const resultats = await Promise.all(cles.map(cle => supprimerDefinitivementSauvegardeCorbeille(cle)));
+    setActionEnCours('');
+    const echecs = resultats.filter(r => !r.ok).length;
+    if(echecs === 0) setMessage({ ok:true, texte:`${cles.length} sauvegarde(s) supprimée(s) définitivement.` });
+    else setMessage({ ok:false, texte:`${cles.length - echecs} supprimée(s), ${echecs} échec(s) — réessayez pour celles restantes.` });
+    setSelectionCorbeille(new Set());
+    chargerCorbeilleSauvegardes();
+  }
+
+  async function viderCorbeille(){
+    const cles = (sauvegardesCorbeille||[]).map(s=>s.cle);
+    setConfirmViderCorbeille(false);
+    setActionEnCours('vidage-corbeille');
+    const resultats = await Promise.all(cles.map(cle => supprimerDefinitivementSauvegardeCorbeille(cle)));
+    setActionEnCours('');
+    const echecs = resultats.filter(r => !r.ok).length;
+    if(echecs === 0) setMessage({ ok:true, texte:`Corbeille des sauvegardes vidée (${cles.length} sauvegarde(s) supprimée(s)).` });
+    else setMessage({ ok:false, texte:`${cles.length - echecs} supprimée(s), ${echecs} échec(s) — réessayez.` });
+    setSelectionCorbeille(new Set());
+    chargerCorbeilleSauvegardes();
   }
 
   // Les diagnostics liés au localStorage (conflit, données en attente) ne dépendent pas de `db` — ce compteur
@@ -2961,10 +3027,14 @@ function DiagnosticView({ db, setDb, isOnline, pendingSync }){
   async function purgerMaintenant(){
     setActionEnCours('purge');
     setMessage(null);
-    await purgerVieillesSauvegardesAuto();
-    await purgerCorbeilleSauvegardes();
+    const res1 = await purgerVieillesSauvegardesAuto();
+    const res2 = await purgerCorbeilleSauvegardes();
     setActionEnCours('');
-    setMessage({ ok:true, texte:'Les sauvegardes de plus de 7 jours ont été déplacées vers la corbeille des sauvegardes (voir plus bas).' });
+    if(!res1.ok || !res2.ok){
+      setMessage({ ok:false, texte:`Échec (${(res1.erreur||res2.erreur||'erreur inconnue')}). Si c'est une permission refusée, les règles de sécurité Firebase doivent être mises à jour pour autoriser "pressing-backups-corbeille" — contactez Claude avec ce message.` });
+    } else {
+      setMessage({ ok:true, texte: res1.deplacees > 0 ? `${res1.deplacees} sauvegarde(s) déplacée(s) vers la corbeille.` : 'Rien à déplacer — aucune sauvegarde automatique de plus de 7 jours pour le moment.' });
+    }
     chargerSauvegardes();
     chargerCorbeilleSauvegardes();
   }
@@ -3651,57 +3721,106 @@ function DiagnosticView({ db, setDb, isOnline, pendingSync }){
       )}
 
       <div className="card" style={{padding:'1.1rem 1.25rem', marginTop:16}}>
-        <h2 style={{margin:'0 0 4px', fontSize:16, color:'var(--pine)'}}>🗑️ Corbeille des sauvegardes</h2>
-        <p style={{fontSize:12.5, color:'var(--steam)', marginTop:0, marginBottom:14, lineHeight:1.5}}>
+        <div style={{display:'flex', justifyContent:'space-between', alignItems:'center', flexWrap:'wrap', gap:10, cursor: sauvegardesCorbeille && sauvegardesCorbeille.length > 0 ? 'pointer' : 'default'}}
+          onClick={()=>{ if(sauvegardesCorbeille && sauvegardesCorbeille.length > 0) setCorbeilleOuverte(o=>!o); }}>
+          <h2 style={{margin:0, fontSize:16, color:'var(--pine)'}}>
+            {corbeilleOuverte ? '📂' : '📁'} Corbeille des sauvegardes{sauvegardesCorbeille ? ` (${sauvegardesCorbeille.length})` : ''}
+            {sauvegardesCorbeille && sauvegardesCorbeille.length > 0 && <span style={{fontSize:12, color:'var(--steam)', fontWeight:400, marginLeft:8}}>{corbeilleOuverte ? '▲ cliquer pour fermer' : '▼ cliquer pour ouvrir'}</span>}
+          </h2>
+          {sauvegardesCorbeille && sauvegardesCorbeille.length > 0 && (
+            <button className="btn btn-sm btn-danger" disabled={!!actionEnCours} onClick={(e)=>{ e.stopPropagation(); setConfirmViderCorbeille(true); }}>
+              {actionEnCours==='vidage-corbeille' ? 'Vidage…' : `🗑️ Vider la corbeille (${sauvegardesCorbeille.length})`}
+            </button>
+          )}
+        </div>
+        <p style={{fontSize:12.5, color:'var(--steam)', marginTop:8, marginBottom: corbeilleOuverte ? 14 : 0, lineHeight:1.5}}>
           Les sauvegardes automatiques de plus de 7 jours atterrissent ici au lieu d'être supprimées tout de suite —
           encore récupérables 30 jours (même règle que la Corbeille des commandes/clients), puis détruites définitivement.
         </p>
-        {sauvegardesCorbeille === null ? (
+        {!corbeilleOuverte ? null : sauvegardesCorbeille === null ? (
           <p style={{color:'var(--steam)', fontSize:13.5}}>Chargement…</p>
         ) : sauvegardesCorbeille.length === 0 ? (
           <p style={{color:'var(--steam)', fontSize:13.5}}>La corbeille des sauvegardes est vide.</p>
         ) : (
-          <div style={{overflow:'auto'}}>
-            <table style={{width:'100%', borderCollapse:'collapse', fontSize:13.5}}>
-              <thead>
-                <tr style={{background:'var(--paper-2)', textAlign:'left'}}>
-                  <th style={th}>Créée le</th>
-                  <th style={th}>Origine</th>
-                  <th style={th}>Taille</th>
-                  <th style={th}>Destruction définitive</th>
-                  <th style={th}>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {sauvegardesCorbeille.map(s => {
-                  const destructionLe = s.dateSuppression ? new Date(s.dateSuppression).getTime() + 30*24*60*60*1000 : null;
-                  const joursRestants = destructionLe ? Math.max(0, Math.ceil((destructionLe - Date.now()) / 86400000)) : null;
-                  return (
-                    <tr key={s.cle} style={{borderTop:'1px solid var(--line)'}}>
-                      <td style={td}>{s.heure ? new Date(s.heure).toLocaleString('fr-FR') : s.cle}</td>
-                      <td style={td}>{labelDeclencheur(s.declencheur)}</td>
-                      <td style={td}>{s.taille}</td>
-                      <td style={{...td, color: joursRestants !== null && joursRestants <= 5 ? 'var(--danger)' : 'var(--steam)'}}>
-                        {joursRestants !== null ? `dans ${joursRestants} jour${joursRestants>1?'s':''}` : '—'}
-                      </td>
-                      <td style={td}>
-                        <div style={{display:'flex', gap:8, flexWrap:'wrap'}}>
-                          <button className="btn btn-sm" disabled={!!actionEnCours} onClick={()=>setCorbeilleARestaurer(s)}>
-                            {actionEnCours===`restauration-corbeille-${s.cle}` ? '…' : '↩️ Remettre dans la liste'}
-                          </button>
-                          <button className="btn btn-sm btn-ghost" style={{color:'var(--danger)'}} disabled={!!actionEnCours} onClick={()=>setCorbeilleASupprimer(s)}>
-                            {actionEnCours===`suppression-corbeille-${s.cle}` ? '…' : 'Supprimer définitivement'}
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <>
+            <div style={{display:'flex', justifyContent:'space-between', alignItems:'center', flexWrap:'wrap', gap:10, marginBottom:10, marginTop:10}}>
+              <button className="btn btn-sm btn-ghost" onClick={toggleToutCorbeille}>
+                {selectionCorbeille.size === sauvegardesCorbeille.length ? 'Tout désélectionner' : `Tout sélectionner (${sauvegardesCorbeille.length})`}
+              </button>
+              {selectionCorbeille.size > 0 && (
+                <button className="btn btn-sm btn-danger" disabled={!!actionEnCours} onClick={()=>setConfirmSuppressionMultiple(true)}>
+                  {actionEnCours==='suppression-corbeille-multiple' ? 'Suppression…' : `Supprimer définitivement la sélection (${selectionCorbeille.size})`}
+                </button>
+              )}
+            </div>
+            <div style={{overflow:'auto'}}>
+              <table style={{width:'100%', borderCollapse:'collapse', fontSize:13.5}}>
+                <thead>
+                  <tr style={{background:'var(--paper-2)', textAlign:'left'}}>
+                    <th style={th}></th>
+                    <th style={th}>Créée le</th>
+                    <th style={th}>Origine</th>
+                    <th style={th}>Taille</th>
+                    <th style={th}>Destruction définitive</th>
+                    <th style={th}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sauvegardesCorbeille.map(s => {
+                    const destructionLe = s.dateSuppression ? new Date(s.dateSuppression).getTime() + 30*24*60*60*1000 : null;
+                    const joursRestants = destructionLe ? Math.max(0, Math.ceil((destructionLe - Date.now()) / 86400000)) : null;
+                    return (
+                      <tr key={s.cle} style={{borderTop:'1px solid var(--line)', background: selectionCorbeille.has(s.cle) ? 'var(--paper-2)' : undefined}}>
+                        <td style={td}>
+                          <input type="checkbox" checked={selectionCorbeille.has(s.cle)} onChange={()=>toggleSelectionCorbeille(s.cle)} />
+                        </td>
+                        <td style={td}>{s.heure ? new Date(s.heure).toLocaleString('fr-FR') : s.cle}</td>
+                        <td style={td}>{labelDeclencheur(s.declencheur)}</td>
+                        <td style={td}>{s.taille}</td>
+                        <td style={{...td, color: joursRestants !== null && joursRestants <= 5 ? 'var(--danger)' : 'var(--steam)'}}>
+                          {joursRestants !== null ? `dans ${joursRestants} jour${joursRestants>1?'s':''}` : '—'}
+                        </td>
+                        <td style={td}>
+                          <div style={{display:'flex', gap:8, flexWrap:'wrap'}}>
+                            <button className="btn btn-sm" disabled={!!actionEnCours} onClick={()=>setCorbeilleARestaurer(s)}>
+                              {actionEnCours===`restauration-corbeille-${s.cle}` ? '…' : '↩️ Remettre dans la liste'}
+                            </button>
+                            <button className="btn btn-sm btn-ghost" style={{color:'var(--danger)'}} disabled={!!actionEnCours} onClick={()=>setCorbeilleASupprimer(s)}>
+                              {actionEnCours===`suppression-corbeille-${s.cle}` ? '…' : 'Supprimer définitivement'}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
+
+      {confirmSuppressionMultiple && (
+        <ConfirmDelete
+          db={db}
+          title="Supprimer définitivement ces sauvegardes ?"
+          actionLabel="Supprimer définitivement"
+          message={`${selectionCorbeille.size} sauvegarde(s) sélectionnée(s) seront détruites immédiatement, sans attendre les 30 jours — action irréversible.`}
+          onConfirm={confirmerSuppressionMultipleCorbeille}
+          onCancel={()=>setConfirmSuppressionMultiple(false)}
+        />
+      )}
+
+      {confirmViderCorbeille && (
+        <ConfirmDelete
+          db={db}
+          title="Vider toute la corbeille des sauvegardes ?"
+          actionLabel="Vider la corbeille"
+          message={`Les ${(sauvegardesCorbeille||[]).length} sauvegarde(s) de la corbeille seront détruites immédiatement, sans attendre les 30 jours — action irréversible.`}
+          onConfirm={viderCorbeille}
+          onCancel={()=>setConfirmViderCorbeille(false)}
+        />
+      )}
 
       {corbeilleARestaurer && (
         <ConfirmDelete
