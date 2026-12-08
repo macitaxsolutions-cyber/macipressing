@@ -10,7 +10,7 @@
 <title>Maci Pressing — Gestion</title>
 <!-- Numéro de version de la page : à changer à chaque déploiement pour que les appareils restés ouverts
      en continu (tablettes de caisse) détectent la mise à jour et se rechargent tout seuls. -->
-<meta name="app-version" content="2026-11-29-6">
+<meta name="app-version" content="2026-12-08-1">
 <!-- PWA -->
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#2D4A3E">
@@ -25,7 +25,7 @@
   // téléphone ouvert ponctuellement récupère une version plus fraîche. On vérifie donc régulièrement, en
   // relisant directement index.html sur le serveur, si le numéro de version a changé — et si oui, on
   // recharge la page pour appliquer la nouvelle version.
-  const APP_VERSION_ACTUELLE = '2026-11-29-6';
+  const APP_VERSION_ACTUELLE = '2026-12-08-1';
   let dejaRecharge = false;
   // Une mise à jour ne doit JAMAIS recharger la page pendant qu'un caissier a l'écran ouvert et actif :
   // s'il est en train de saisir une commande (données pas encore enregistrées, donc pas encore dans la
@@ -12841,6 +12841,7 @@ function DepensesView({ site, updateSite, db, employeId }){
   const [moisOuvertDepenses, setMoisOuvertDepenses] = useState(null);
   const [filtreMode, setFiltreMode] = useState('tous');
   const [filtreSaisiPar, setFiltreSaisiPar] = useState('tous');
+  const [salaireDetailOuvert, setSalaireDetailOuvert] = useState(null); // id du groupe « Salaires du jour » déplié (null = tous fermés)
 
   const depenses = (site.depenses || []);
   const remunerations = (site.remunerations || []);
@@ -13165,7 +13166,7 @@ function DepensesView({ site, updateSite, db, employeId }){
             // fois les versements regroupés sous une seule ligne « Salaires du jour (N versements) ».
             const beneficiaireId = l.original ? l.original.autoCaissierId : null;
             const beneficiaireNom = beneficiaireId ? ((site.employes.find(e=>e.id===beneficiaireId)||{}).nom || 'Employé supprimé') : null;
-            groupes[key].detailSalaires.push({ nom: beneficiaireNom || 'Non attribué', montant: l.montant });
+            groupes[key].detailSalaires.push({ nom: beneficiaireNom || 'Non attribué', montant: l.montant, original: l.original, ligneId: l.id });
           } else if(l.categorie === 'Paiement repasseur' && l.isOrphan){
             // Ne regroupe que les prestations encore virtuelles (reliquat historique sans dépense propre) —
             // une vraie dépense enregistrée (isOrphan: false, désormais toujours UNE ligne par décaissement
@@ -13289,18 +13290,29 @@ function DepensesView({ site, updateSite, db, employeId }){
                     <td style={{...td, fontWeight:700}} className="mono">{fmtGNF(g.total)}</td>
                     <td></td>
                   </tr>
-                  {estOuvert && g.lignes.map(l => (
-                    <tr key={l.id} style={{borderTop:'1px solid var(--line)', background:'var(--paper)'}}>
+                  {estOuvert && g.lignes.map(l => {
+                    // Une ligne « Salaires du jour (N versements) » est cliquable pour dérouler chaque
+                    // versement individuel — le gérant peut alors modifier (ex: rattacher un « Non attribué »
+                    // à un employé) ou supprimer CE versement précis, même une fois regroupé à l'affichage.
+                    const estSalaireGroupe = l.detailSalaires && l.detailSalaires.length > 0;
+                    const detailOuvert = estSalaireGroupe && salaireDetailOuvert === l.id;
+                    return (
+                    <React.Fragment key={l.id}>
+                    <tr style={{borderTop:'1px solid var(--line)', background:'var(--paper)', cursor: estSalaireGroupe ? 'pointer' : 'default'}}
+                      onClick={estSalaireGroupe ? (()=>setSalaireDetailOuvert(detailOuvert ? null : l.id)) : undefined}>
                       <td style={{...td, whiteSpace:'nowrap', paddingLeft:28}}>{fmtDate(l.date)}</td>
                       <td style={td}>
+                        {estSalaireGroupe && <span style={{marginRight:5, color:'var(--steam)'}}>{detailOuvert ? '▾' : '▸'}</span>}
                         {l.description}
                         {l.isOrphan && !l.isGrouped && <span className="tag" style={{marginLeft:6, fontSize:9.5, background:'var(--warn-light)', color:'var(--warn)'}}>Historique</span>}
                         {l.isGrouped && <span className="tag" style={{marginLeft:6, fontSize:9.5, background:'var(--pine-light)', color:'var(--pine)'}}>Groupé</span>}
                         {/* Indice : à qui chaque versement de salaire regroupé est réellement crédité — distinct
-                            de « Saisi par » (qui décaisse l'argent, pas forcément le bénéficiaire). */}
+                            de « Saisi par » (qui décaisse l'argent, pas forcément le bénéficiaire). Cliquer sur
+                            la ligne déplie le détail pour modifier/supprimer chaque versement (gérant). */}
                         {l.detailSalaires && l.detailSalaires.length > 0 && (
                           <div style={{fontSize:11, color:'var(--steam)', marginTop:3, fontWeight:400}}>
                             {l.detailSalaires.map((d,i) => `${d.nom} : ${fmtGNF(d.montant)}`).join(' · ')}
+                            {!employeId && <span style={{marginLeft:6, fontStyle:'italic'}}>({detailOuvert ? 'cliquer pour réduire' : 'cliquer pour modifier/supprimer'})</span>}
                           </div>
                         )}
                       </td>
@@ -13331,7 +13343,39 @@ function DepensesView({ site, updateSite, db, employeId }){
                         )}
                       </td>
                     </tr>
-                  ))}
+                    {/* Détail dépliable d'une ligne « Salaires du jour » : chaque versement individuel redevient
+                        modifiable/supprimable — réservé au gérant (!employeId) car ça touche directement la paie. */}
+                    {detailOuvert && l.detailSalaires.map((d,i) => (
+                      <tr key={`${l.id}-detail-${i}`} style={{borderTop:'1px solid var(--line)', background:'var(--paper-2)'}}>
+                        <td style={{...td, whiteSpace:'nowrap', paddingLeft:46, fontSize:12}}>{fmtDate(d.original ? d.original.date : l.date)}</td>
+                        <td style={{...td, fontSize:12, color:'var(--steam)'}}>↳ Salaire — {d.nom}</td>
+                        {CATEGORIES_DEPENSES_AFFICHAGE.map(cat => (
+                          <td key={cat} style={{...td, color: cat==='Salaires' ? 'var(--danger)' : 'var(--line)', fontWeight: cat==='Salaires' ? 600 : 400}} className="mono">
+                            {cat === 'Salaires' ? fmtGNF(d.montant) : '—'}
+                          </td>
+                        ))}
+                        <td style={{...td, color:'var(--steam)'}}>—</td>
+                        <td style={td}></td>
+                        <td style={{...td, color: (d.original && d.original.modePaiement)!=='Orange Money' ? 'var(--pine)' : 'var(--line)'}} className="mono">{(d.original && d.original.modePaiement)!=='Orange Money' ? fmtGNF(d.montant) : '—'}</td>
+                        <td style={{...td, color: (d.original && d.original.modePaiement)==='Orange Money' ? 'var(--pine)' : 'var(--line)'}} className="mono">{(d.original && d.original.modePaiement)==='Orange Money' ? fmtGNF(d.montant) : '—'}</td>
+                        <td style={{...td, color:'var(--danger)', fontWeight:600}} className="mono">{fmtGNF(d.montant)}</td>
+                        <td style={{...td, textAlign:'right'}}>
+                          {!employeId && d.original && (
+                            <div style={{display:'flex', gap:6, justifyContent:'flex-end'}} onClick={e=>e.stopPropagation()}>
+                              <button className="btn btn-ghost btn-sm" style={{color:'var(--pine)'}} onClick={()=>setEditDep({...d.original, categorie: categorieAffichee(d.original, remunerations)})}>
+                                <Icon name="edit" size={14}/>
+                              </button>
+                              <button className="btn btn-ghost btn-sm" style={{color:'var(--danger)'}} onClick={()=>setConfirmDep(d.original)}>
+                                <Icon name="trash" size={14}/>
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                    </React.Fragment>
+                    );
+                  })}
                 </React.Fragment>
               );
             })}
@@ -13392,6 +13436,18 @@ function DepensesView({ site, updateSite, db, employeId }){
                     ↺ Employé du jour ({employeResponsableCaisse(site, editDep.date) ? employeResponsableCaisse(site, editDep.date).nom : '—'})
                   </button>
                 )}
+              </div>
+            )}
+            {!employeId && editDep.categorie === 'Salaires' && (
+              <div>
+                <label>Employé (bénéficiaire de ce salaire)</label>
+                <select value={editDep.autoCaissierId||''} onChange={e=>setEditDep({...editDep, autoCaissierId:e.target.value||null})}>
+                  <option value="">— Non attribué —</option>
+                  {(site.employes||[]).map(e => <option key={e.id} value={e.id}>{e.nom}</option>)}
+                </select>
+                <div style={{fontSize:11.5, color:'var(--steam)', marginTop:4}}>
+                  C'est ce champ qui détermine à qui ce versement est crédité dans « Salaires du jour ». Utile pour corriger un versement « Non attribué ».
+                </div>
               </div>
             )}
             <div style={{display:'flex', justifyContent:'flex-end', gap:10}}>
