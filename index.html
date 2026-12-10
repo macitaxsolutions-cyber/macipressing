@@ -10,7 +10,7 @@
 <title>Maci Pressing — Gestion</title>
 <!-- Numéro de version de la page : à changer à chaque déploiement pour que les appareils restés ouverts
      en continu (tablettes de caisse) détectent la mise à jour et se rechargent tout seuls. -->
-<meta name="app-version" content="2026-12-10-2">
+<meta name="app-version" content="2026-12-10-4">
 <!-- PWA -->
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#2D4A3E">
@@ -25,7 +25,7 @@
   // téléphone ouvert ponctuellement récupère une version plus fraîche. On vérifie donc régulièrement, en
   // relisant directement index.html sur le serveur, si le numéro de version a changé — et si oui, on
   // recharge la page pour appliquer la nouvelle version.
-  const APP_VERSION_ACTUELLE = '2026-12-10-2';
+  const APP_VERSION_ACTUELLE = '2026-12-10-4';
   let dejaRecharge = false;
   // Une mise à jour ne doit JAMAIS recharger la page pendant qu'un caissier a l'écran ouvert et actif :
   // s'il est en train de saisir une commande (données pas encore enregistrées, donc pas encore dans la
@@ -10384,7 +10384,22 @@ function NewCommandeModal({ site, updateSite, onClose, employeId, prefill }){
     const numeroSaisi = (numeroManuel||'').trim();
     const cmdIdNouveau = uid('cmd_');
     const clientPourRegistre = workingClients.find(c=>c.id===finalClientId);
-    const infosRegistre = { cmdId: cmdIdNouveau, date: dateCreationFinale, client: clientPourRegistre ? clientPourRegistre.nom : '', tel: clientPourRegistre ? (clientPourRegistre.tel||'') : '', total, emisLe: new Date().toISOString(), employeId: employeId || null };
+    // « snapshot » : copie complète du contenu de la commande (articles, rabais, express, acompte, RDV, notes)
+    // gardée dans le registre des numéros — contrairement au reste du registre (qui ne sert qu'à éviter les
+    // doublons de numéro), ceci permet de restaurer une commande ENTIÈREMENT automatiquement si elle venait à
+    // disparaître plus tard (voir « Restaurer automatiquement » dans Numéros de reçu → Reçus émis introuvables),
+    // sans que le gérant ait à ressaisir les articles à la main.
+    const snapshotRegistre = {
+      lignes, rabais: montantRabais, totalBrut, express,
+      expressMajoration: express ? Number(expressMajoration)||0 : 0,
+      montantExpress, acompte: montantAcompte,
+      modePaiement: montantAcompte > 0 ? modePaiementDepot : null,
+      dateRetraitPrevue: dateRetrait || null,
+      dateRdvRecuperation: dateRdv || (express ? todayISO() : null),
+      heureRdvRecuperation: heureRdv || null,
+      notes: notes.trim(),
+    };
+    const infosRegistre = { cmdId: cmdIdNouveau, date: dateCreationFinale, client: clientPourRegistre ? clientPourRegistre.nom : '', tel: clientPourRegistre ? (clientPourRegistre.tel||'') : '', total, emisLe: new Date().toISOString(), employeId: employeId || null, snapshot: snapshotRegistre };
     // Numéro automatique : on ne se fie plus au seul compteur site.seq (qui peut reculer après une perte de
     // données) — voir attribuerNumeroAutomatique : saute tout numéro déjà vu et le réserve dans le registre.
     let numeroFinal, seqUtilisee = seq;
@@ -10397,12 +10412,16 @@ function NewCommandeModal({ site, updateSite, onClose, employeId, prefill }){
       numeroFinal = attrib.numero;
       seqUtilisee = attrib.seq;
     }
+    // Le gérant ne tient jamais lui-même la caisse : quand c'est lui qui restaure une commande disparue
+    // (prefill, employeId absent), on attribue le reçu à l'employé normalement responsable de la caisse ce
+    // jour-là (même planning que le décaissement du salaire journalier) plutôt qu'au gérant par défaut.
+    const caissierAuto = employeId || (prefill ? ((employeResponsableCaisse(site, dateDepot)||{}).id || null) : null);
     const cmd = {
       id: cmdIdNouveau,
       numero: numeroFinal,
       numeroSaisiManuellement: !!numeroSaisi,
       clientId: finalClientId,
-      caissierEmpId: employeId || null,
+      caissierEmpId: caissierAuto,
       lignes,
       statut: 'Reçu',
       paiement: montantAcompte >= total ? 'paye' : 'impaye',
@@ -11149,6 +11168,7 @@ function EditCommandeModal({ cmd, site, updateSite, onClose, employeId=null, db 
   // puisque calcCommandeTotal recalcule le total à partir des lignes (inchangées ici) ET de cmd.rabais —
   // changer le rabais après coup se répercute donc automatiquement partout (reçus, tableaux de bord...).
   const [rabais, setRabais] = useState(String(cmd.rabais || 0));
+  const [caissierEmpId, setCaissierEmpId] = useState(cmd.caissierEmpId || '');
   const [demandeConfirmation, setDemandeConfirmation] = useState(false);
   const [enCours, setEnCours] = useState(false);
   const [erreur, setErreur] = useState('');
@@ -11162,6 +11182,12 @@ function EditCommandeModal({ cmd, site, updateSite, onClose, employeId=null, db 
   const nouveauTotalApercu = calcCommandeTotal({ ...cmd, rabais: rabaisNum }, site.services);
   const acompteActuel = Number(cmd.acompte) || 0;
   const depasseAcompte = rabaisChange && nouveauTotalApercu < acompteActuel;
+  // Employé réellement crédité d'avoir émis ce reçu (caisse) — à corriger notamment quand une commande
+  // restaurée automatiquement (voir NumerosRecusCard) s'est vue attribuer « Gérant » faute de mieux, alors
+  // que le gérant lui-même ne tient jamais la caisse et n'émet jamais de reçu en personne.
+  const employesCaissiers = (site.employes||[]).filter(e => e.role !== 'Repasseur' && !estEmployeEmballeur(e));
+  const caissierChange = (caissierEmpId||null) !== (cmd.caissierEmpId||null);
+  function nomCaissier(id){ return id ? ((site.employes||[]).find(e=>e.id===id)||{}).nom || 'Employé supprimé' : 'Gérant'; }
 
   function listeChangements(){
     const ch = [];
@@ -11171,6 +11197,7 @@ function EditCommandeModal({ cmd, site, updateSite, onClose, employeId=null, db 
     if(notes.trim() !== (cmd.notes||'').trim()) ch.push(`notes « ${(cmd.notes||'').trim()||'—'} » → « ${notes.trim()||'—'} »`);
     if((dateRetrait||'') !== (cmd.dateRetraitPrevue||'')) ch.push(`RDV de récupération ${d(cmd.dateRetraitPrevue)} → ${d(dateRetrait)}`);
     if((dateRdv||'') !== (cmd.dateRdvRecuperation||'') || (heureRdv||'') !== (cmd.heureRdvRecuperation||'')) ch.push(`rendez-vous ${d(cmd.dateRdvRecuperation)}${cmd.heureRdvRecuperation?' '+cmd.heureRdvRecuperation:''} → ${d(dateRdv)}${heureRdv?' '+heureRdv:''}`);
+    if(caissierChange) ch.push(`employé ${nomCaissier(cmd.caissierEmpId)} → ${nomCaissier(caissierEmpId||null)}`);
     return ch;
   }
 
@@ -11203,6 +11230,7 @@ function EditCommandeModal({ cmd, site, updateSite, onClose, employeId=null, db 
         dateRetraitPrevue: dateRetrait || null,
         dateRdvRecuperation: dateRdv || null,
         heureRdvRecuperation: heureRdv || null,
+        caissierEmpId: caissierEmpId || null,
         modifieeLe: new Date().toISOString(),
         modifieePar: auteurNom,
       };
@@ -11257,6 +11285,18 @@ function EditCommandeModal({ cmd, site, updateSite, onClose, employeId=null, db 
         <div><label>Notes</label>
           <input type="text" value={notes} onChange={e=>setNotes(e.target.value)} placeholder="Tache, bouton manquant…" />
         </div>
+        {!employeId && (
+          <div>
+            <label>Employé ayant émis ce reçu</label>
+            <select value={caissierEmpId} onChange={e=>setCaissierEmpId(e.target.value)}>
+              <option value="">Gérant (moi-même)</option>
+              {employesCaissiers.map(e => <option key={e.id} value={e.id}>{e.nom}</option>)}
+            </select>
+            <p style={{fontSize:11.5, color:'var(--steam)', margin:'4px 0 0', lineHeight:1.4}}>
+              À corriger notamment pour une commande restaurée automatiquement (Numéros de reçu) qui s'est vue attribuée « Gérant » par défaut, faute de savoir qui était de caisse ce jour-là.
+            </p>
+          </div>
+        )}
         <div>
           <label>🏷️ Rabais (GNF)</label>
           <input type="number" value={rabais} onChange={e=>setRabais(e.target.value)} min={0} max={totalActuel + (Number(cmd.rabais)||0)} />
@@ -14783,6 +14823,73 @@ function NumerosRecusCard({ site, updateSite }){
     } finally { setEnCours(false); }
   }
 
+  // Restauration ENTIÈREMENT automatique, sans aucune ressaisie : disponible uniquement quand le registre a
+  // gardé un « snapshot » complet de la commande (articles, rabais, express, acompte, RDV, notes — voir
+  // NewCommandeModal, capturé pour toute commande créée depuis la mise à jour qui a introduit ce mécanisme).
+  // Les commandes disparues AVANT cette mise à jour n'ont jamais eu ce snapshot enregistré (seul le total
+  // existait) : pour celles-là, seule « Restaurer avec saisie manuelle » ci-dessus reste possible.
+  async function restaurerCommandeAutomatique(e){
+    setMessage(''); setEnCours(true);
+    try{
+      const snap = e.snapshot;
+      if(!snap || !Array.isArray(snap.lignes) || snap.lignes.length === 0){
+        setMessage(`❌ ${e.numero} : le détail des articles n'a pas été conservé pour cette commande (créée avant la mise à jour du 10/12/2026) — utilisez « ♻️ Restaurer cette commande » pour la ressaisir avec les articles depuis le reçu PDF.`);
+        return;
+      }
+      let clients = site.clients;
+      const telNorm = (e.tel||'').replace(/\D/g,'');
+      let clientTrouve = telNorm ? clients.find(c => (c.tel||'').replace(/\D/g,'') === telNorm) : null;
+      let clientId;
+      if(clientTrouve){
+        clientId = clientTrouve.id;
+      } else if(e.client){
+        const nouveauClient = { id: uid('cli_'), nom: capitalizeNom(e.client), tel: e.tel || '', canalPref:'SMS', dateInscription: todayISO() };
+        clients = [...clients, nouveauClient];
+        clientId = nouveauClient.id;
+      } else {
+        setMessage(`❌ ${e.numero} : aucun nom de client connu pour ce reçu — impossible de restaurer automatiquement.`);
+        return;
+      }
+      const cmdIdNouveau = uid('cmd_');
+      const dateCreationFinale = e.date || new Date().toISOString();
+      // Le gérant ne tient jamais lui-même la caisse : on attribue ce reçu restauré à l'employé normalement
+      // responsable de la caisse ce jour-là (même planning que le décaissement du salaire journalier — voir
+      // employeResponsableCaisse) plutôt qu'au gérant par défaut. Modifiable ensuite depuis Modifier la commande.
+      const empDuJour = employeResponsableCaisse(site, dateCreationFinale.slice(0,10));
+      const cmd = {
+        id: cmdIdNouveau,
+        numero: e.numero,
+        numeroSaisiManuellement: true,
+        clientId,
+        caissierEmpId: empDuJour ? empDuJour.id : null,
+        lignes: snap.lignes,
+        statut: 'Reçu',
+        paiement: (Number(snap.acompte)||0) >= (Number(e.total)||0) ? 'paye' : 'impaye',
+        acompte: Number(snap.acompte)||0,
+        modePaiement: snap.modePaiement || null,
+        paiements: (Number(snap.acompte)||0) > 0 ? [{ id: uid('pmt_'), montant: Number(snap.acompte)||0, mode: snap.modePaiement || 'Espèces', date: dateCreationFinale, employeId: null }] : [],
+        rabais: Number(snap.rabais)||0,
+        totalBrut: Number(snap.totalBrut)||Number(e.total)||0,
+        express: !!snap.express,
+        expressMajoration: Number(snap.expressMajoration)||0,
+        montantExpress: Number(snap.montantExpress)||0,
+        dateCreation: dateCreationFinale,
+        dateRetraitPrevue: snap.dateRetraitPrevue || null,
+        dateRdvRecuperation: snap.dateRdvRecuperation || null,
+        heureRdvRecuperation: snap.heureRdvRecuperation || null,
+        notes: snap.notes || '',
+        receiptPdfUrl: e.pdf || null,
+        restaureAutomatiquementLe: new Date().toISOString(),
+      };
+      const infos = { cmdId: cmdIdNouveau, date: dateCreationFinale, client: e.client||'', tel: e.tel||'', total: e.total, emisLe: new Date().toISOString(), manuel:true, snapshot: snap };
+      registreLocalEcrire(site.id, e.numero, infos);
+      await registreEnLigneReserver(site.id, e.numero, infos);
+      updateSite({ ...site, clients, commandes: [cmd, ...site.commandes] });
+      setMessage(`✅ ${e.numero} restaurée automatiquement pour ${e.client || 'le client'} (${fmtGNF(e.total||0)}) — aucune ressaisie nécessaire.`);
+      await chargerRegistre();
+    } finally { setEnCours(false); }
+  }
+
   async function chercherPdfOrphelins(){
     setOrphelins('chargement');
     try{
@@ -14875,12 +14982,16 @@ function NumerosRecusCard({ site, updateSite }){
 
           <div>
             <h4 style={{margin:'0 0 6px', fontSize:14}}>Reçus émis introuvables</h4>
-            <p style={{fontSize:12, color:'var(--steam)', margin:'0 0 6px', lineHeight:1.5}}>Numéros remis à un client mais dont la commande n'existe plus (ni dans les commandes, ni dans la corbeille). Cliquez « ♻️ Restaurer cette commande » : ça libère le numéro et ouvre directement Nouvelle commande avec le client, la date et ce numéro déjà pré-remplis — il ne reste qu'à ressaisir les articles à partir du reçu PDF (le détail des articles n'est pas conservé ici, seul le montant total l'est).</p>
+            <p style={{fontSize:12, color:'var(--steam)', margin:'0 0 6px', lineHeight:1.5}}>Numéros remis à un client mais dont la commande n'existe plus (ni dans les commandes, ni dans la corbeille). Pour une commande créée depuis le 10/12/2026, « ⚡ Restaurer automatiquement » recrée tout (articles, montants, RDV) sans aucune ressaisie. Pour une commande plus ancienne (détail des articles non conservé à l'époque), utilisez « ♻️ Restaurer cette commande » : ça pré-remplit le client, la date et le numéro, il ne reste qu'à ressaisir les articles depuis le reçu PDF.</p>
             {introuvables.length === 0 ? <p style={{fontSize:13, margin:0}}>Aucun.</p> : introuvables.map(e => (
               <div key={e.numero + e.cmdId} style={{fontSize:13, padding:'6px 0', borderTop:'1px solid var(--line)', lineHeight:1.5}}>
                 <span className="mono" style={{fontWeight:700}}>{e.numero}</span> — {e.client || '—'} {e.tel ? `(${e.tel})` : ''} · {e.date ? fmtDate(e.date.slice(0,10)) : ''} · {e.total != null ? fmtGNF(e.total) : ''}
                 {e.pdf && <> · <a href={e.pdf} target="_blank" rel="noopener noreferrer">📄 reçu PDF</a></>}
-                {' · '}<button type="button" className="btn btn-sm" style={{padding:'2px 8px', fontSize:11.5}} disabled={enCours} onClick={()=>restaurerCommande(e)}>♻️ Restaurer cette commande</button>
+                {e.snapshot && Array.isArray(e.snapshot.lignes) && e.snapshot.lignes.length > 0 ? (
+                  <>{' · '}<button type="button" className="btn btn-sm" style={{padding:'2px 8px', fontSize:11.5}} disabled={enCours} onClick={()=>restaurerCommandeAutomatique(e)}>⚡ Restaurer automatiquement</button></>
+                ) : (
+                  <>{' · '}<button type="button" className="btn btn-sm" style={{padding:'2px 8px', fontSize:11.5}} disabled={enCours} onClick={()=>restaurerCommande(e)}>♻️ Restaurer cette commande</button></>
+                )}
                 {' '}<button type="button" className="btn btn-ghost btn-sm" style={{padding:'2px 8px', fontSize:11.5}} disabled={enCours} onClick={()=>libererNumeroIntrouvable(e)}>🔓 Libérer ce numéro seulement</button>
                 {e.numeroReprisParAutre && <div style={{color:'var(--danger)', fontSize:12}}>⚠️ Ce numéro est aujourd'hui porté par une autre commande : renumérotez celle-ci ou ressaisissez avec un suffixe.</div>}
               </div>
