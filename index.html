@@ -10,7 +10,7 @@
 <title>Maci Pressing — Gestion</title>
 <!-- Numéro de version de la page : à changer à chaque déploiement pour que les appareils restés ouverts
      en continu (tablettes de caisse) détectent la mise à jour et se rechargent tout seuls. -->
-<meta name="app-version" content="2026-12-08-1">
+<meta name="app-version" content="2026-12-10-2">
 <!-- PWA -->
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#2D4A3E">
@@ -25,7 +25,7 @@
   // téléphone ouvert ponctuellement récupère une version plus fraîche. On vérifie donc régulièrement, en
   // relisant directement index.html sur le serveur, si le numéro de version a changé — et si oui, on
   // recharge la page pour appliquer la nouvelle version.
-  const APP_VERSION_ACTUELLE = '2026-12-08-1';
+  const APP_VERSION_ACTUELLE = '2026-12-10-2';
   let dejaRecharge = false;
   // Une mise à jour ne doit JAMAIS recharger la page pendant qu'un caissier a l'écran ouvert et actif :
   // s'il est en train de saisir une commande (données pas encore enregistrées, donc pas encore dans la
@@ -10283,9 +10283,12 @@ function EncaisserModal({ cmd, site, onClose, onSave }){
 const th = { padding:'10px 14px', fontSize:12, fontWeight:700, color:'var(--pine)', textTransform:'uppercase', letterSpacing:'0.03em' };
 const td = { padding:'10px 14px' };
 
-function NewCommandeModal({ site, updateSite, onClose, employeId }){
+function NewCommandeModal({ site, updateSite, onClose, employeId, prefill }){
+  // prefill : { numero, clientNom, clientTel, date } — utilisé quand on restaure une commande disparue
+  // depuis Paramètres → Numéros de reçu → « Reçus émis introuvables » (bouton « Restaurer cette commande »).
+  // Pré-remplit le numéro, la date de dépôt et essaie de retrouver le client existant par téléphone.
   const [clientId, setClientId] = useState('');
-  const [clientSearch, setClientSearch] = useState('');
+  const [clientSearch, setClientSearch] = useState(prefill ? (prefill.clientNom||'') : '');
   const [newClientMode, setNewClientMode] = useState(false);
   const [newClientNom, setNewClientNom] = useState('');
   const [newClientIndicatif, setNewClientIndicatif] = useState('+224');
@@ -10293,8 +10296,19 @@ function NewCommandeModal({ site, updateSite, onClose, employeId }){
   const newClientTelComplet = newClientTel.trim() ? `${newClientIndicatif} ${newClientTel.trim()}` : '';
   const doublonNewClientTel = useMemo(() => newClientMode ? trouverClientMemeTelAutreNom(site.clients, newClientTelComplet, newClientNom) : null, [newClientMode, site.clients, newClientTelComplet, newClientNom]);
   const [lignes, setLignes] = useState([]);
-  const [dateDepot, setDateDepot] = useState(todayISO());
-  const [numeroManuel, setNumeroManuel] = useState('');
+  const [dateDepot, setDateDepot] = useState(prefill && prefill.date ? prefill.date : todayISO());
+  const [numeroManuel, setNumeroManuel] = useState(prefill ? (prefill.numero||'') : '');
+
+  // Si le numéro de téléphone fourni correspond à un client déjà existant, on le sélectionne directement —
+  // évite de recréer un doublon pour un client qui existe presque certainement déjà.
+  useEffect(() => {
+    if(prefill && prefill.clientTel){
+      const telNorm = String(prefill.clientTel).replace(/\D/g,'');
+      const match = telNorm ? site.clients.find(c => (c.tel||'').replace(/\D/g,'') === telNorm) : null;
+      if(match){ setClientId(match.id); setClientSearch(match.nom); }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [dateRetrait, setDateRetrait] = useState('');
   const [notes, setNotes] = useState('');
   const [dateRdv, setDateRdv] = useState('');
@@ -10457,8 +10471,13 @@ function NewCommandeModal({ site, updateSite, onClose, employeId }){
   }
 
   return (
-    <ModalShell title="Nouvelle commande" onClose={onClose} width={620}>
+    <ModalShell title={prefill ? `Restaurer la commande ${prefill.numero}` : "Nouvelle commande"} onClose={onClose} width={620}>
       <div style={{display:'grid', gap:18}}>
+        {prefill && (
+          <div style={{background:'var(--warn-light)', color:'#7a5c00', borderRadius:8, padding:'10px 12px', fontSize:12.5, lineHeight:1.5}}>
+            ♻️ Restauration d'une commande disparue — le numéro de reçu <strong>{prefill.numero}</strong> et la date sont déjà pré-remplis, et le client a été retrouvé si son numéro correspond à une fiche existante. Ouvrez le reçu PDF (dans Numéros de reçu) pour ressaisir les bons articles et le bon montant ci-dessous : ce détail n'était pas conservé.
+          </div>
+        )}
         <div>
           <label>Client</label>
           {!newClientMode ? (
@@ -14607,6 +14626,7 @@ function NumerosRecusCard({ site, updateSite }){
   const [recherche, setRecherche] = useState('');
   const [aRenvoyer, setARenvoyer] = useState(null); // { tel, texte, numero }
   const [orphelins, setOrphelins] = useState(null); // null | 'chargement' | { ok, liste }
+  const [restaurationPrefill, setRestaurationPrefill] = useState(null); // { numero, clientNom, clientTel, date } — commande « introuvable » en cours de recréation via Nouvelle commande
 
   async function chargerRegistre(){
     setRegistreOk(null);
@@ -14736,6 +14756,33 @@ function NumerosRecusCard({ site, updateSite }){
       : `✅ Le prochain numéro sera ${ticketNumber(site.code, n)} (sauf s'il est déjà pris).`);
   }
 
+  // Libère définitivement un numéro « introuvable » (reçu émis mais commande disparue, ni dans les
+  // commandes ni dans la corbeille) — sans ça, ce numéro reste à jamais marqué comme pris dans le registre
+  // (réservé à une commande qui n'existe plus) et bloque toute tentative de le recréer, que ce soit via
+  // Nouvelle commande ou via « Modifier le numéro d'une commande ».
+  async function libererNumeroIntrouvable(e){
+    setMessage(''); setEnCours(true);
+    try{
+      registreLocalSupprimer(site.id, e.numero, e.cmdId);
+      await registreEnLigneLiberer(site.id, e.numero, e.cmdId);
+      setMessage(`✅ ${e.numero} est maintenant libre — vous pouvez le ressaisir (Nouvelle commande → numéro de reçu déjà remis, ou Modifier le numéro d'une commande).`);
+      await chargerRegistre();
+    } finally { setEnCours(false); }
+  }
+
+  // Enchaîne directement les deux étapes (libérer le numéro + ouvrir Nouvelle commande pré-remplie) pour
+  // que tout se passe depuis cette même section « Numéros de reçu », là où se trouve le reçu introuvable —
+  // plutôt que d'obliger le gérant à aller cliquer ailleurs dans Commandes.
+  async function restaurerCommande(e){
+    setMessage(''); setEnCours(true);
+    try{
+      registreLocalSupprimer(site.id, e.numero, e.cmdId);
+      await registreEnLigneLiberer(site.id, e.numero, e.cmdId);
+      await chargerRegistre();
+      setRestaurationPrefill({ numero: e.numero, clientNom: e.client || '', clientTel: e.tel || '', date: e.date ? e.date.slice(0,10) : todayISO() });
+    } finally { setEnCours(false); }
+  }
+
   async function chercherPdfOrphelins(){
     setOrphelins('chargement');
     try{
@@ -14828,11 +14875,13 @@ function NumerosRecusCard({ site, updateSite }){
 
           <div>
             <h4 style={{margin:'0 0 6px', fontSize:14}}>Reçus émis introuvables</h4>
-            <p style={{fontSize:12, color:'var(--steam)', margin:'0 0 6px', lineHeight:1.5}}>Numéros remis à un client mais dont la commande n'existe plus (ni dans les commandes, ni dans la corbeille). Pour la remettre : Nouvelle commande → « 🔁 Ressaisir un reçu déjà remis » → saisir ce numéro.</p>
+            <p style={{fontSize:12, color:'var(--steam)', margin:'0 0 6px', lineHeight:1.5}}>Numéros remis à un client mais dont la commande n'existe plus (ni dans les commandes, ni dans la corbeille). Cliquez « ♻️ Restaurer cette commande » : ça libère le numéro et ouvre directement Nouvelle commande avec le client, la date et ce numéro déjà pré-remplis — il ne reste qu'à ressaisir les articles à partir du reçu PDF (le détail des articles n'est pas conservé ici, seul le montant total l'est).</p>
             {introuvables.length === 0 ? <p style={{fontSize:13, margin:0}}>Aucun.</p> : introuvables.map(e => (
               <div key={e.numero + e.cmdId} style={{fontSize:13, padding:'6px 0', borderTop:'1px solid var(--line)', lineHeight:1.5}}>
                 <span className="mono" style={{fontWeight:700}}>{e.numero}</span> — {e.client || '—'} {e.tel ? `(${e.tel})` : ''} · {e.date ? fmtDate(e.date.slice(0,10)) : ''} · {e.total != null ? fmtGNF(e.total) : ''}
                 {e.pdf && <> · <a href={e.pdf} target="_blank" rel="noopener noreferrer">📄 reçu PDF</a></>}
+                {' · '}<button type="button" className="btn btn-sm" style={{padding:'2px 8px', fontSize:11.5}} disabled={enCours} onClick={()=>restaurerCommande(e)}>♻️ Restaurer cette commande</button>
+                {' '}<button type="button" className="btn btn-ghost btn-sm" style={{padding:'2px 8px', fontSize:11.5}} disabled={enCours} onClick={()=>libererNumeroIntrouvable(e)}>🔓 Libérer ce numéro seulement</button>
                 {e.numeroReprisParAutre && <div style={{color:'var(--danger)', fontSize:12}}>⚠️ Ce numéro est aujourd'hui porté par une autre commande : renumérotez celle-ci ou ressaisissez avec un suffixe.</div>}
               </div>
             ))}
@@ -14855,6 +14904,9 @@ function NumerosRecusCard({ site, updateSite }){
             )}
           </div>
         </div>
+      )}
+      {restaurationPrefill && (
+        <NewCommandeModal site={site} updateSite={updateSite} onClose={()=>{ setRestaurationPrefill(null); chargerRegistre(); }} prefill={restaurationPrefill} />
       )}
     </div>
   );
