@@ -10,7 +10,7 @@
 <title>Maci Pressing — Gestion</title>
 <!-- Numéro de version de la page : à changer à chaque déploiement pour que les appareils restés ouverts
      en continu (tablettes de caisse) détectent la mise à jour et se rechargent tout seuls. -->
-<meta name="app-version" content="2026-12-10-4">
+<meta name="app-version" content="2026-12-11-1">
 <!-- PWA -->
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#2D4A3E">
@@ -25,7 +25,7 @@
   // téléphone ouvert ponctuellement récupère une version plus fraîche. On vérifie donc régulièrement, en
   // relisant directement index.html sur le serveur, si le numéro de version a changé — et si oui, on
   // recharge la page pour appliquer la nouvelle version.
-  const APP_VERSION_ACTUELLE = '2026-12-10-4';
+  const APP_VERSION_ACTUELLE = '2026-12-11-1';
   let dejaRecharge = false;
   // Une mise à jour ne doit JAMAIS recharger la page pendant qu'un caissier a l'écran ouvert et actif :
   // s'il est en train de saisir une commande (données pas encore enregistrées, donc pas encore dans la
@@ -8904,8 +8904,21 @@ function CorbeilleView({ site, updateSite }){
     updateSite(nextSite);
   }
 
-  function purgeOne(entryId){
-    updateSite({ ...site, corbeille: corbeille.filter(e=>e.id!==entryId) });
+  // Supprimer définitivement une commande (ou une réinitialisation groupée de commandes) depuis la Corbeille
+  // doit aussi libérer son numéro de reçu dans le registre anti-doublon — sinon ce numéro reste bloqué pour
+  // toujours (même une fois la commande introuvable partout), empêchant par exemple de renuméroter une autre
+  // commande avec ce numéro. Avant cette correction, seul « Reçus émis introuvables » (Numéros de reçu)
+  // permettait de débloquer un tel numéro après coup.
+  async function purgeOne(entry){
+    if(entry.type === 'commande' && entry.data && entry.data.numero){
+      registreLocalSupprimer(site.id, entry.data.numero, entry.data.id);
+      await registreEnLigneLiberer(site.id, entry.data.numero, entry.data.id);
+    } else if(entry.type === 'commandes_reset' && Array.isArray(entry.data)){
+      entry.data.forEach(c => {
+        if(c && c.numero){ registreLocalSupprimer(site.id, c.numero, c.id); registreEnLigneLiberer(site.id, c.numero, c.id); }
+      });
+    }
+    updateSite({ ...site, corbeille: corbeille.filter(e=>e.id!==entry.id) });
   }
 
   return (
@@ -8925,7 +8938,7 @@ function CorbeilleView({ site, updateSite }){
               </div>
               <div style={{display:'flex', gap:8}}>
                 <button className="btn btn-sm" onClick={()=>restore(entry)}>↩️ Restaurer</button>
-                <button className="btn btn-ghost btn-sm" style={{color:'var(--danger)'}} onClick={()=>purgeOne(entry.id)}>Supprimer définitivement</button>
+                <button className="btn btn-ghost btn-sm" style={{color:'var(--danger)'}} onClick={()=>purgeOne(entry)}>Supprimer définitivement</button>
               </div>
             </div>
           ))}
