@@ -10,7 +10,7 @@
 <title>Maci Pressing — Gestion</title>
 <!-- Numéro de version de la page : à changer à chaque déploiement pour que les appareils restés ouverts
      en continu (tablettes de caisse) détectent la mise à jour et se rechargent tout seuls. -->
-<meta name="app-version" content="2026-12-11-1">
+<meta name="app-version" content="2026-12-11-2">
 <!-- PWA -->
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#2D4A3E">
@@ -25,7 +25,7 @@
   // téléphone ouvert ponctuellement récupère une version plus fraîche. On vérifie donc régulièrement, en
   // relisant directement index.html sur le serveur, si le numéro de version a changé — et si oui, on
   // recharge la page pour appliquer la nouvelle version.
-  const APP_VERSION_ACTUELLE = '2026-12-11-1';
+  const APP_VERSION_ACTUELLE = '2026-12-11-2';
   let dejaRecharge = false;
   // Une mise à jour ne doit JAMAIS recharger la page pendant qu'un caissier a l'écran ouvert et actif :
   // s'il est en train de saisir une commande (données pas encore enregistrées, donc pas encore dans la
@@ -9564,6 +9564,14 @@ function CommandesView({ site, updateSite, editable, employeId, db }){
   // la fois au lieu de toutes les commandes d'un coup (sinon le tableau devient énorme et lent à charger).
   const COMMANDES_PAR_PAGE = 50;
   const [page, setPage] = useState(1);
+  // Fiche client cliquable depuis la colonne « Client » du tableau — historique des commandes et solde
+  // impayé (comptes recevables) du client, sans avoir à repasser par la page Clients.
+  const [clientDetailId, setClientDetailId] = useState(null);
+  const [editClientDepuisCmd, setEditClientDepuisCmd] = useState(null);
+  function saveEditClientDepuisCmd(updated){
+    updateSite({ ...site, clients: site.clients.map(c => c.id===updated.id ? updated : c) });
+    setEditClientDepuisCmd(null);
+  }
 
   function toggleSort(field){
     if(sortBy === field) setSortDir(d => d === 'asc' ? 'desc' : 'asc');
@@ -9977,7 +9985,11 @@ function CommandesView({ site, updateSite, editable, employeId, db }){
                     <span className="mono" style={{fontWeight:600}}>{cmd.numero}</span>
                     {cmd.express && <span className="tag" style={{background:'var(--rust-light)', color:'var(--rust)', marginLeft:6}}>⚡ Express</span>}
                   </td>
-                  <td style={td}>{client ? client.nom : '—'}</td>
+                  <td style={td}>
+                    {client ? (
+                      <span style={{color:'var(--pine)', textDecoration:'underline', cursor:'pointer'}} onClick={()=>setClientDetailId(client.id)}>{client.nom}</span>
+                    ) : '—'}
+                  </td>
                   <td style={td}>{cmd.lignes.reduce((s,l)=>s+l.qte,0)} article(s)</td>
                   <td style={td}>
                     <div className="mono">{fmtGNF(total)}</div>
@@ -10118,6 +10130,14 @@ function CommandesView({ site, updateSite, editable, employeId, db }){
       {showEncaisserSansCommande && <EncaisserSansCommandeModal site={site} updateSite={updateSite} employeId={employeId} onClose={()=>setShowEncaisserSansCommande(false)} />}
       {encaisserCmd && <EncaisserModal cmd={encaisserCmd} site={site} onClose={()=>setEncaisserCmd(null)} onSave={(montant, mode, rabaisSupp, datePaiement)=>enregistrerPaiement(encaisserCmd, montant, mode, rabaisSupp, datePaiement)} />}
       {correctionPaiementCmd && <CorrigerPaiementModal cmd={correctionPaiementCmd} site={site} updateSite={updateSite} db={db} employeId={employeId||null} onClose={()=>setCorrectionPaiementCmd(null)} />}
+      {clientDetailId && (() => {
+        const clientDetail = site.clients.find(c => c.id === clientDetailId);
+        return clientDetail ? (
+          <ClientDetailModal client={clientDetail} site={site} onClose={()=>setClientDetailId(null)}
+            onEdit={(c)=>{ setClientDetailId(null); setEditClientDepuisCmd(c); }} />
+        ) : null;
+      })()}
+      {editClientDepuisCmd && <EditClientModal client={editClientDepuisCmd} clients={site.clients} onSave={saveEditClientDepuisCmd} onClose={()=>setEditClientDepuisCmd(null)} />}
     </div>
   );
 }
@@ -12251,6 +12271,12 @@ function DoublonsClientsModal({ site, updateSite, db, groupes, onClose }){
 function ClientDetailModal({ client, site, onClose, onEdit }){
   const cmds = site.commandes.filter(c => c.clientId === client.id).sort((a,b)=>new Date(b.dateCreation)-new Date(a.dateCreation));
   const total = cmds.reduce((s,c)=>s+calcCommandeTotal(c, site.services), 0);
+  // Compte recevable : ce que CE client doit encore (solde = total − acompte déjà versé) sur chacune de ses
+  // commandes, toutes périodes confondues — indépendant du statut (une commande « Prête » ou « Récupérée »
+  // peut très bien rester partiellement impayée).
+  const soldeParCmd = (c) => Math.max(0, calcCommandeTotal(c, site.services) - (Number(c.acompte)||0));
+  const totalImpaye = cmds.reduce((s,c)=>s+soldeParCmd(c), 0);
+  const nbImpayees = cmds.filter(c=>soldeParCmd(c) > 0).length;
   return (
     <ModalShell title={client.nom} onClose={onClose} width={560}>
       <div style={{display:'flex', justifyContent:'space-between', alignItems:'flex-start', marginBottom:18}}>
@@ -12263,14 +12289,17 @@ function ClientDetailModal({ client, site, onClose, onEdit }){
           <Icon name="edit" size={13}/> Modifier
         </button>
       </div>
-      <div style={{display:'flex', gap:14, marginBottom:18}}>
+      <div style={{display:'flex', gap:14, marginBottom:18, flexWrap:'wrap'}}>
         <StatMini label="Commandes" value={cmds.length} />
         <StatMini label="Total dépensé" value={fmtGNF(total)} />
+        <StatMini label={`Solde à recevoir${nbImpayees>0 ? ` (${nbImpayees})` : ''}`} value={fmtGNF(totalImpaye)} />
       </div>
       <h3 style={{fontSize:14, margin:'0 0 10px'}}>Historique</h3>
       <div style={{maxHeight:280, overflowY:'auto'}}>
         {cmds.length === 0 && <p style={{fontSize:13, color:'var(--steam)'}}>Aucune commande pour ce client.</p>}
-        {cmds.map(c => (
+        {cmds.map(c => {
+          const solde = soldeParCmd(c);
+          return (
           <div key={c.id} style={{display:'flex', justifyContent:'space-between', alignItems:'center', padding:'8px 0', borderBottom:'1px solid var(--line)', fontSize:13}}>
             <div>
               <span className="mono" style={{fontWeight:600}}>{c.numero}</span>
@@ -12278,10 +12307,12 @@ function ClientDetailModal({ client, site, onClose, onEdit }){
             </div>
             <div style={{display:'flex', gap:8, alignItems:'center'}}>
               <span className={`tag ${STATUT_TAG_CLASS[c.statut]}`}>{c.statut}</span>
+              {solde > 0 && <span className="tag tag-impaye">Doit {fmtGNF(solde)}</span>}
               <span className="mono">{fmtGNF(calcCommandeTotal(c, site.services))}</span>
             </div>
           </div>
-        ))}
+          );
+        })}
       </div>
     </ModalShell>
   );
