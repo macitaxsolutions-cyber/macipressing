@@ -10,7 +10,7 @@
 <title>Maci Pressing — Gestion</title>
 <!-- Numéro de version de la page : à changer à chaque déploiement pour que les appareils restés ouverts
      en continu (tablettes de caisse) détectent la mise à jour et se rechargent tout seuls. -->
-<meta name="app-version" content="2026-12-11-2">
+<meta name="app-version" content="2026-12-12-2">
 <!-- PWA -->
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#2D4A3E">
@@ -25,7 +25,7 @@
   // téléphone ouvert ponctuellement récupère une version plus fraîche. On vérifie donc régulièrement, en
   // relisant directement index.html sur le serveur, si le numéro de version a changé — et si oui, on
   // recharge la page pour appliquer la nouvelle version.
-  const APP_VERSION_ACTUELLE = '2026-12-11-2';
+  const APP_VERSION_ACTUELLE = '2026-12-12-2';
   let dejaRecharge = false;
   // Une mise à jour ne doit JAMAIS recharger la page pendant qu'un caissier a l'écran ouvert et actif :
   // s'il est en train de saisir une commande (données pas encore enregistrées, donc pas encore dans la
@@ -2595,6 +2595,60 @@ function getPaiementsCommande(c){
   if(c.paiements && c.paiements.length) return c.paiements;
   if(c.modePaiement && Number(c.acompte) > 0) return [{ montant: Number(c.acompte), mode: c.modePaiement, date: c.dateCreation, employeId: c.caissierEmpId || null }];
   return [];
+}
+
+// Evalue, pour un client donne, sa rapidite a payer et sa rapidite a venir recuperer ses articles une
+// fois prets. Retourne des moyennes en jours (null si aucune donnee mesurable). Pour une commande encore
+// impayee ou encore en attente de retrait, le retard "en cours" (jusqu'a aujourd'hui) est compte, pour que
+// la moyenne reflete bien un client lent a l'instant present, pas seulement son historique clos.
+function performanceClient(site, clientId){
+  const cmds = site.commandes.filter(c => c.clientId === clientId);
+  const maintenant = Date.now();
+  let sommePaiement = 0, nbPaiement = 0;
+  let sommeRecup = 0, nbRecup = 0;
+  let totalFacture = 0, totalPaye = 0;
+  cmds.forEach(c => {
+    const total = calcCommandeTotal(c, site.services);
+    totalFacture += total;
+    totalPaye += Math.min(total, Number(c.acompte) || 0);
+    const debut = new Date(c.dateCreation).getTime();
+    if(!isNaN(debut) && total > 0){
+      if(c.paiement === 'paye'){
+        const paiements = getPaiementsCommande(c).filter(p => p.date).sort((a,b) => new Date(a.date) - new Date(b.date));
+        let cumul = 0, dateComplet = null;
+        for(const p of paiements){
+          cumul += Number(p.montant) || 0;
+          if(cumul >= total - 1){ dateComplet = p.date; break; }
+        }
+        const fin = dateComplet ? new Date(dateComplet).getTime() : debut;
+        if(!isNaN(fin)){ sommePaiement += Math.max(0, (fin - debut) / 86400000); nbPaiement++; }
+      } else {
+        sommePaiement += Math.max(0, (maintenant - debut) / 86400000);
+        nbPaiement++;
+      }
+    }
+    if(c.datePretEffective){
+      const pret = new Date(c.datePretEffective).getTime();
+      if(!isNaN(pret)){
+        if(c.statut === 'Récupéré' && c.dateRecuperationEffective){
+          const fin = new Date(c.dateRecuperationEffective).getTime();
+          if(!isNaN(fin)){ sommeRecup += Math.max(0, (fin - pret) / 86400000); nbRecup++; }
+        } else if(c.statut === 'Prêt'){
+          sommeRecup += Math.max(0, (maintenant - pret) / 86400000);
+          nbRecup++;
+        }
+      }
+    }
+  });
+  return {
+    nbCommandes: cmds.length,
+    delaiPaiementMoyen: nbPaiement > 0 ? sommePaiement / nbPaiement : null,
+    nbPaiementMesure: nbPaiement,
+    delaiRecuperationMoyen: nbRecup > 0 ? sommeRecup / nbRecup : null,
+    nbRecupMesure: nbRecup,
+    totalFacture,
+    totalPaye,
+  };
 }
 
 // « Encaisser sans commande » : date à utiliser pour compter l'argent réellement REÇU (Espèces/Orange Money,
@@ -9729,7 +9783,15 @@ function CommandesView({ site, updateSite, editable, employeId, db }){
   }
 
   function advanceStatut(cmd){
-    const updated = { ...cmd, statut: nextStatut(cmd.statut) };
+    const nouveauStatutCalc = nextStatut(cmd.statut);
+    // On horodate le passage a "Pret" et a "Recupere" (une seule fois, jamais ecrase) pour pouvoir
+    // ensuite mesurer, par client, la rapidite de recuperation une fois les articles prets.
+    const updated = {
+      ...cmd,
+      statut: nouveauStatutCalc,
+      ...(nouveauStatutCalc === 'Prêt' && !cmd.datePretEffective ? { datePretEffective: new Date().toISOString() } : {}),
+      ...(nouveauStatutCalc === 'Récupéré' && !cmd.dateRecuperationEffective ? { dateRecuperationEffective: new Date().toISOString() } : {}),
+    };
     const client = site.clients.find(c => c.id === cmd.clientId);
     const total = calcCommandeTotal(cmd, site.services);
     const acompte = Number(cmd.acompte) || 0;
@@ -11927,6 +11989,8 @@ function ClientsView({ site, updateSite, db, isGerant }){
   const [clientsSelectionnes, setClientsSelectionnes] = useState([]);
   const [confirmSuppressionMultiple, setConfirmSuppressionMultiple] = useState(false);
   const [showDoublons, setShowDoublons] = useState(false);
+  const [triClassement, setTriClassement] = useState(''); // ''|'paiement'|'recuperation'|'commandes'
+  const [triClassementDir, setTriClassementDir] = useState('asc');
 
   const groupesDoublons = useMemo(() => detecterDoublonsClients(site.clients), [site.clients]);
 
@@ -11941,6 +12005,39 @@ function ClientsView({ site, updateSite, db, isGerant }){
     const total = cmds.reduce((s,c)=>s+calcCommandeTotal(c, site.services), 0);
     const impaye = cmds.filter(c=>c.paiement==='impaye').reduce((s,c)=>s+calcCommandeTotal(c, site.services), 0);
     return { count: cmds.length, total, impaye };
+  }
+
+  // Classement des clients par rapidite de paiement / de recuperation, pour reperer d'un coup d'oeil les
+  // clients ponctuels et ceux qui trainent (demande du gerant). null = pas encore de donnee mesurable pour
+  // ce client (aucune commande concernee) ; ces clients sont toujours relegues en fin de liste, quel que
+  // soit le sens du tri, pour ne pas fausser le classement avec une absence de donnee.
+  const filteredClasse = useMemo(() => {
+    const avecPerf = filtered.map(c => ({ client: c, perf: performanceClient(site, c.id) }));
+    if(!triClassement) return avecPerf;
+    const dir = triClassementDir === 'asc' ? 1 : -1;
+    const getVal = (x) => {
+      if(triClassement === 'commandes') return x.perf.nbCommandes;
+      if(triClassement === 'paiement') return x.perf.delaiPaiementMoyen;
+      if(triClassement === 'recuperation') return x.perf.delaiRecuperationMoyen;
+      if(triClassement === 'facture') return x.perf.totalFacture;
+      if(triClassement === 'paye') return x.perf.totalPaye;
+      return null;
+    };
+    return [...avecPerf].sort((a,b) => {
+      const va = getVal(a), vb = getVal(b);
+      if(va === null && vb === null) return 0;
+      if(va === null) return 1;
+      if(vb === null) return -1;
+      return (va - vb) * dir;
+    });
+  }, [filtered, site.commandes, site.services, triClassement, triClassementDir]);
+
+  function BadgeDelai({ valeur, seuils }){
+    if(valeur === null || valeur === undefined) return <span style={{fontSize:11.5, color:'var(--steam)'}}>Pas encore de donnée</span>;
+    const [rapide, moyen] = seuils;
+    const coul = valeur <= rapide ? { bg:'var(--pine-light)', fg:'var(--pine)' } : valeur <= moyen ? { bg:'var(--paper-2)', fg:'var(--steam)' } : { bg:'var(--warn-light)', fg:'#B45309' };
+    const texte = valeur < 1 ? `${Math.round(valeur*24)} h` : `${valeur.toFixed(1)} j`;
+    return <span style={{fontSize:11.5, fontWeight:600, padding:'2px 8px', borderRadius:100, background:coul.bg, color:coul.fg}}>{texte} en moyenne</span>;
   }
 
   function saveEditClient(updated){
@@ -11997,10 +12094,37 @@ function ClientsView({ site, updateSite, db, isGerant }){
           </div>
         } />
 
-      <div style={{position:'relative', maxWidth:320, marginBottom:18}}>
-        <input type="text" placeholder="Rechercher…" value={search} onChange={e=>setSearch(e.target.value)} style={{paddingLeft:34}}/>
-        <Icon name="search" size={15} style={{position:'absolute', left:11, top:11, color:'var(--steam)'}}/>
+      <div style={{display:'flex', gap:14, flexWrap:'wrap', alignItems:'center', marginBottom:18}}>
+        <div style={{position:'relative', maxWidth:320, flex:'1 1 240px'}}>
+          <input type="text" placeholder="Rechercher…" value={search} onChange={e=>setSearch(e.target.value)} style={{paddingLeft:34}}/>
+          <Icon name="search" size={15} style={{position:'absolute', left:11, top:11, color:'var(--steam)'}}/>
+        </div>
+        <div style={{display:'flex', gap:8, alignItems:'center'}}>
+          <label style={{fontSize:12.5, color:'var(--steam)', whiteSpace:'nowrap'}}>Classer par</label>
+          <select value={triClassement} onChange={e=>setTriClassement(e.target.value)} style={{fontSize:13}}>
+            <option value="">— Aucun (ordre habituel)</option>
+            <option value="paiement">Rapidité de paiement</option>
+            <option value="recuperation">Rapidité de récupération</option>
+            <option value="commandes">Nombre de commandes</option>
+            <option value="facture">Total facturé</option>
+            <option value="paye">Total payé</option>
+          </select>
+          {triClassement && (
+            <button type="button" className="btn btn-sm" onClick={()=>setTriClassementDir(d=>d==='asc'?'desc':'asc')} title="Inverser le sens du tri">
+              {triClassementDir==='asc' ? '▲ Croissant' : '▼ Décroissant'}
+            </button>
+          )}
+        </div>
       </div>
+      {triClassement && (
+        <p style={{fontSize:12, color:'var(--steam)', margin:'-10px 0 18px'}}>
+          {triClassement==='paiement' ? "Plus le délai est court, plus le client paie vite. Un client sans commande payée/en cours de paiement n'a pas encore de donnée mesurable." : null}
+          {triClassement==='recuperation' ? "Mesuré entre le moment où la commande est « Prêt » et le moment où elle est « Récupéré ». Les commandes créées avant cette fonctionnalité ne comptent pas." : null}
+          {triClassement==='commandes' ? "Nombre total de commandes enregistrées pour ce client." : null}
+          {triClassement==='facture' ? "Somme du montant total de toutes les commandes de ce client, payées ou non." : null}
+          {triClassement==='paye' ? "Somme des montants déjà réellement encaissés auprès de ce client (acomptes et paiements cumulés)." : null}
+        </p>
+      )}
 
       {selectionMode && (
         <div style={{display:'flex', justifyContent:'space-between', alignItems:'center', gap:10, padding:'10px 14px', background:'var(--warn-light)', borderRadius:8, marginBottom:14, flexWrap:'wrap'}}>
@@ -12016,7 +12140,7 @@ function ClientsView({ site, updateSite, db, isGerant }){
       )}
 
       <div style={{display:'grid', gridTemplateColumns:'repeat(3, 1fr)', gap:14}}>
-        {filtered.map(c => {
+        {filteredClasse.map(({ client: c, perf }) => {
           const st = clientStats(c.id);
           return (
             <div key={c.id} className="card" style={{padding:'1.1rem 1.25rem', outline: clientsSelectionnes.includes(c.id) ? '2px solid var(--pine)' : 'none', outlineOffset:2}}>
@@ -12044,12 +12168,23 @@ function ClientsView({ site, updateSite, db, isGerant }){
               </div>
               <div style={{display:'flex', gap:14, marginTop:12, fontSize:12.5, color:'var(--steam)', cursor:'pointer'}} onClick={()=>selectionMode ? toggleSelectionClient(c.id) : setSelected(c)}>
                 <span>{st.count} commande(s)</span>
-                <span className="mono">{fmtGNF(st.total)} cumulé</span>
+                <span className="mono">{fmtGNF(st.total)} facturé</span>
+                <span className="mono">{fmtGNF(perf.totalPaye)} payé</span>
+              </div>
+              <div style={{display:'flex', gap:14, marginTop:8, flexWrap:'wrap'}}>
+                <div style={{display:'flex', gap:6, alignItems:'center'}}>
+                  <span style={{fontSize:11, color:'var(--steam)'}}>Paiement :</span>
+                  <BadgeDelai valeur={perf.delaiPaiementMoyen} seuils={[0.5, 3]} />
+                </div>
+                <div style={{display:'flex', gap:6, alignItems:'center'}}>
+                  <span style={{fontSize:11, color:'var(--steam)'}}>Récupération :</span>
+                  <BadgeDelai valeur={perf.delaiRecuperationMoyen} seuils={[1, 3]} />
+                </div>
               </div>
             </div>
           );
         })}
-        {filtered.length === 0 && <p style={{color:'var(--steam)'}}>Aucun client trouvé.</p>}
+        {filteredClasse.length === 0 && <p style={{color:'var(--steam)'}}>Aucun client trouvé.</p>}
       </div>
 
       {confirmSuppressionMultiple && (
