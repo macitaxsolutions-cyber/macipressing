@@ -10,7 +10,7 @@
 <title>Maci Pressing — Gestion</title>
 <!-- Numéro de version de la page : à changer à chaque déploiement pour que les appareils restés ouverts
      en continu (tablettes de caisse) détectent la mise à jour et se rechargent tout seuls. -->
-<meta name="app-version" content="2026-12-12-4">
+<meta name="app-version" content="2026-12-12-5">
 <!-- PWA -->
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#2D4A3E">
@@ -25,7 +25,7 @@
   // téléphone ouvert ponctuellement récupère une version plus fraîche. On vérifie donc régulièrement, en
   // relisant directement index.html sur le serveur, si le numéro de version a changé — et si oui, on
   // recharge la page pour appliquer la nouvelle version.
-  const APP_VERSION_ACTUELLE = '2026-12-12-4';
+  const APP_VERSION_ACTUELLE = '2026-12-12-5';
   let dejaRecharge = false;
   // Une mise à jour ne doit JAMAIS recharger la page pendant qu'un caissier a l'écran ouvert et actif :
   // s'il est en train de saisir une commande (données pas encore enregistrées, donc pas encore dans la
@@ -10083,7 +10083,12 @@ function CommandesView({ site, updateSite, editable, employeId, db }){
                   <td style={{...td, textAlign:'right'}}>
                     <div style={{display:'flex', gap:6, justifyContent:'flex-end', flexWrap:'nowrap', whiteSpace:'nowrap'}}>
                       <button className="btn btn-ghost btn-sm" onClick={()=>setOpenTicket(cmd)}>Voir</button>
-                      {editable && cmd.statut === 'Reçu' && (
+                      {editable && (
+                        // Modifier (numéro de reçu, quantités, rabais…) est désormais accessible quel que soit
+                        // le statut de la commande, pour le gérant ET pour l'employé — avant, ce bouton
+                        // disparaissait dès que la commande quittait « Reçu », ce qui empêchait l'employé de
+                        // corriger un numéro de reçu omis une fois la commande déjà en cours de traitement
+                        // (le gérant, lui, pouvait encore le faire via Paramètres → Numéros de reçu).
                         <button className="btn btn-ghost btn-sm" style={{color:'var(--pine)'}} onClick={()=>setEditCmd(cmd)}><Icon name="edit" size={13}/></button>
                       )}
                       {editable && !employeId && (
@@ -11186,7 +11191,7 @@ function ConfirmerModification({ db, site, employeId, message, actionLabel='Conf
         <p style={{fontSize:14, color:'var(--ink)', marginBottom:16, lineHeight:1.5}}>{message}</p>
         {avecMotif && (
           <div style={{marginBottom:12}}>
-            <label>Raison {isGerant ? '(facultatif)' : ''}</label>
+            <label>Raison {isGerant ? '(facultatif)' : '(obligatoire)'}</label>
             <input type="text" value={motif} onChange={e=>{ setMotif(e.target.value); setError(''); }} placeholder="Ex : erreur de saisie, commande en double…" />
           </div>
         )}
