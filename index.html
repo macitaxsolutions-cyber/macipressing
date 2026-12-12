@@ -10,7 +10,7 @@
 <title>Maci Pressing — Gestion</title>
 <!-- Numéro de version de la page : à changer à chaque déploiement pour que les appareils restés ouverts
      en continu (tablettes de caisse) détectent la mise à jour et se rechargent tout seuls. -->
-<meta name="app-version" content="2026-12-12-2">
+<meta name="app-version" content="2026-12-12-4">
 <!-- PWA -->
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#2D4A3E">
@@ -25,7 +25,7 @@
   // téléphone ouvert ponctuellement récupère une version plus fraîche. On vérifie donc régulièrement, en
   // relisant directement index.html sur le serveur, si le numéro de version a changé — et si oui, on
   // recharge la page pour appliquer la nouvelle version.
-  const APP_VERSION_ACTUELLE = '2026-12-12-2';
+  const APP_VERSION_ACTUELLE = '2026-12-12-4';
   let dejaRecharge = false;
   // Une mise à jour ne doit JAMAIS recharger la page pendant qu'un caissier a l'écran ouvert et actif :
   // s'il est en train de saisir une commande (données pas encore enregistrées, donc pas encore dans la
@@ -11264,6 +11264,24 @@ function EditCommandeModal({ cmd, site, updateSite, onClose, employeId=null, db 
   // changer le rabais après coup se répercute donc automatiquement partout (reçus, tableaux de bord...).
   const [rabais, setRabais] = useState(String(cmd.rabais || 0));
   const [caissierEmpId, setCaissierEmpId] = useState(cmd.caissierEmpId || '');
+  // Quantites des articles : modifiable par le gerant ET par l'employe (ex: erreur de saisie au depot,
+  // article oublie ou en trop). Mettre une quantite a 0 retire l'article de la commande.
+  const [lignesEdit, setLignesEdit] = useState(() => cmd.lignes.map(l => ({ ...l })));
+  const [nouvelArticleId, setNouvelArticleId] = useState('');
+  const [nouvelArticleQte, setNouvelArticleQte] = useState('1');
+  function ajouterArticleOublie(){
+    if(!nouvelArticleId) return;
+    const qteAjout = Math.max(1, Math.floor(Number(nouvelArticleQte) || 1));
+    setLignesEdit(prev => {
+      const existe = prev.find(l => l.serviceId === nouvelArticleId);
+      if(existe) return prev.map(l => l.serviceId === nouvelArticleId ? { ...l, qte: Number(l.qte||0) + qteAjout } : l);
+      return [...prev, { serviceId: nouvelArticleId, qte: qteAjout }];
+    });
+    setNouvelArticleId(''); setNouvelArticleQte('1');
+  }
+  function supprimerArticle(idx){
+    setLignesEdit(prev => prev.map((x,i) => i===idx ? { ...x, qte: 0 } : x));
+  }
   const [demandeConfirmation, setDemandeConfirmation] = useState(false);
   const [enCours, setEnCours] = useState(false);
   const [erreur, setErreur] = useState('');
@@ -11274,9 +11292,36 @@ function EditCommandeModal({ cmd, site, updateSite, onClose, employeId=null, db 
   const rabaisNum = Math.max(0, Number(rabais) || 0);
   const rabaisChange = rabaisNum !== (Number(cmd.rabais) || 0);
   const totalActuel = calcCommandeTotal(cmd, site.services);
-  const nouveauTotalApercu = calcCommandeTotal({ ...cmd, rabais: rabaisNum }, site.services);
+  // Lignes retenues pour l'enregistrement : quantite > 0 seulement (une quantite mise a 0 retire l'article).
+  const lignesFinal = lignesEdit.filter(l => Number(l.qte) > 0).map(l => ({ ...l, qte: Math.floor(Number(l.qte)) }));
+  const lignesChange = (() => {
+    const avant = {}; cmd.lignes.forEach(l => { avant[l.serviceId] = (avant[l.serviceId]||0) + Number(l.qte||0); });
+    const apres = {}; lignesFinal.forEach(l => { apres[l.serviceId] = (apres[l.serviceId]||0) + Number(l.qte||0); });
+    const tousIds = new Set([...Object.keys(avant), ...Object.keys(apres)]);
+    return [...tousIds].some(id => (avant[id]||0) !== (apres[id]||0));
+  })();
+  function changementsLignes(){
+    const avant = {}; cmd.lignes.forEach(l => { avant[l.serviceId] = (avant[l.serviceId]||0) + Number(l.qte||0); });
+    const apres = {}; lignesFinal.forEach(l => { apres[l.serviceId] = (apres[l.serviceId]||0) + Number(l.qte||0); });
+    const tousIds = new Set([...Object.keys(avant), ...Object.keys(apres)]);
+    const chs = [];
+    tousIds.forEach(id => {
+      const a = avant[id]||0, b = apres[id]||0;
+      if(a !== b){
+        const svc = site.services.find(s=>s.id===id);
+        chs.push(`${svc ? svc.nom : 'Article'} : ${a} → ${b}`);
+      }
+    });
+    return chs;
+  }
+  // L'eventuel supplement Express est recalcule au prorata du nouveau total brut (meme formule qu'a la
+  // creation de la commande), pour qu'il reste cohérent si la quantite d'articles change.
+  const totalBrutNouveau = lignesFinal.reduce((s,l) => { const svc = site.services.find(x=>x.id===l.serviceId); return s + (svc?svc.prix:0) * l.qte; }, 0);
+  const baseApresRabaisNouveau = Math.max(0, totalBrutNouveau - rabaisNum);
+  const montantExpressNouveau = cmd.express ? Math.round(baseApresRabaisNouveau * (Number(cmd.expressMajoration)||0) / 100) : 0;
+  const nouveauTotalApercu = baseApresRabaisNouveau + montantExpressNouveau;
   const acompteActuel = Number(cmd.acompte) || 0;
-  const depasseAcompte = rabaisChange && nouveauTotalApercu < acompteActuel;
+  const depasseAcompte = (rabaisChange || lignesChange) && nouveauTotalApercu < acompteActuel;
   // Employé réellement crédité d'avoir émis ce reçu (caisse) — à corriger notamment quand une commande
   // restaurée automatiquement (voir NumerosRecusCard) s'est vue attribuer « Gérant » faute de mieux, alors
   // que le gérant lui-même ne tient jamais la caisse et n'émet jamais de reçu en personne.
@@ -11293,6 +11338,7 @@ function EditCommandeModal({ cmd, site, updateSite, onClose, employeId=null, db 
     if((dateRetrait||'') !== (cmd.dateRetraitPrevue||'')) ch.push(`RDV de récupération ${d(cmd.dateRetraitPrevue)} → ${d(dateRetrait)}`);
     if((dateRdv||'') !== (cmd.dateRdvRecuperation||'') || (heureRdv||'') !== (cmd.heureRdvRecuperation||'')) ch.push(`rendez-vous ${d(cmd.dateRdvRecuperation)}${cmd.heureRdvRecuperation?' '+cmd.heureRdvRecuperation:''} → ${d(dateRdv)}${heureRdv?' '+heureRdv:''}`);
     if(caissierChange) ch.push(`employé ${nomCaissier(cmd.caissierEmpId)} → ${nomCaissier(caissierEmpId||null)}`);
+    if(lignesChange) ch.push(...changementsLignes());
     return ch;
   }
 
@@ -11315,9 +11361,11 @@ function EditCommandeModal({ cmd, site, updateSite, onClose, employeId=null, db 
         if(!res.ok){ setErreur(res.message); return; }
         cmdMaj = res.cmdMaj; client = res.client; total = res.total;
       }
+      cmdMaj = { ...cmdMaj, lignes: lignesFinal, montantExpress: montantExpressNouveau };
       total = calcCommandeTotal({ ...cmdMaj, rabais: rabaisNum }, site.services);
-      // Si le nouveau rabais fait tomber le total sous ce qui a déjà été payé, la commande est considérée
-      // entièrement payée (pas de solde négatif affiché) — aucun remboursement n'est créé automatiquement.
+      // Si le nouveau rabais et/ou la nouvelle quantite font tomber le total sous ce qui a déjà été payé,
+      // la commande est considérée entièrement payée (pas de solde négatif affiché) — aucun remboursement
+      // n'est créé automatiquement.
       cmdMaj = {
         ...cmdMaj, notes: notes.trim(),
         rabais: rabaisNum,
@@ -11356,8 +11404,47 @@ function EditCommandeModal({ cmd, site, updateSite, onClose, employeId=null, db 
   }
 
   return (
-    <ModalShell title={`Modifier commande ${cmd.numero}`} onClose={onClose} width={460}>
+    <ModalShell title={`Modifier commande ${cmd.numero}`} onClose={onClose} width={500}>
       <div style={{display:'grid', gap:14}}>
+        <div>
+          <label>Articles et quantités</label>
+          <div style={{display:'grid', gap:6, marginTop:4}}>
+            {lignesEdit.map((l, idx) => {
+              const svc = site.services.find(s => s.id === l.serviceId);
+              return (
+                <div key={l.serviceId + idx} style={{display:'flex', alignItems:'center', gap:10, padding:'6px 10px', background: Number(l.qte)<=0 ? 'var(--warn-light)' : 'var(--paper-2)', borderRadius:8}}>
+                  <span style={{flex:1, fontSize:13}}>{svc ? svc.nom : 'Article supprimé'}{svc ? <span style={{color:'var(--steam)'}}> — {fmtGNF(svc.prix)}/u</span> : ''}</span>
+                  <input type="number" min={0} value={l.qte}
+                    onChange={e => { const v = e.target.value; setLignesEdit(prev => prev.map((x,i) => i===idx ? { ...x, qte: v } : x)); }}
+                    style={{width:64, padding:'5px 8px', textAlign:'center'}} />
+                  <span className="mono" style={{fontSize:12.5, minWidth:70, textAlign:'right'}}>{svc ? fmtGNF(svc.prix * (Number(l.qte)||0)) : ''}</span>
+                  <button type="button" className="btn btn-ghost btn-sm" style={{padding:'4px 7px', color:'var(--danger)'}} onClick={()=>supprimerArticle(idx)} title="Retirer cet article">
+                    <Icon name="trash" size={13}/>
+                  </button>
+                </div>
+              );
+            })}
+            {lignesEdit.length === 0 && <p style={{fontSize:12.5, color:'var(--steam)', margin:0}}>Aucun article — ajoutez-en un ci-dessous.</p>}
+          </div>
+          <div style={{display:'flex', gap:8, alignItems:'center', marginTop:10, padding:'8px 10px', background:'var(--paper-2)', borderRadius:8}}>
+            <select value={nouvelArticleId} onChange={e=>setNouvelArticleId(e.target.value)} style={{flex:1, fontSize:13}}>
+              <option value="">+ Ajouter un article oublié…</option>
+              {site.services.map(s => <option key={s.id} value={s.id}>{s.nom} — {fmtGNF(s.prix)}/u</option>)}
+            </select>
+            <input type="number" min={1} value={nouvelArticleQte} onChange={e=>setNouvelArticleQte(e.target.value)} style={{width:64, padding:'5px 8px', textAlign:'center'}} />
+            <button type="button" className="btn btn-sm" disabled={!nouvelArticleId} onClick={ajouterArticleOublie}>Ajouter</button>
+          </div>
+          <p style={{fontSize:11.5, color: lignesChange ? 'var(--rust)' : 'var(--steam)', margin:'6px 0 0', lineHeight:1.4}}>
+            {lignesChange
+              ? `⚠️ ${changementsLignes().join(' ; ')} — le total de la commande passera de ${fmtGNF(totalActuel)} à ${fmtGNF(nouveauTotalApercu)}.${depasseAcompte ? ' Ce montant déjà payé (' + fmtGNF(acompteActuel) + ') dépassera le nouveau total — la commande sera marquée entièrement payée, sans remboursement automatique.' : ''}`
+              : 'Modifiez une quantité, retirez un article (icône corbeille) ou ajoutez-en un oublié ci-dessous. Disponible pour le gérant et l\'employé (ex : erreur de saisie au dépôt).'}
+          </p>
+          {(cmd.statut === 'Prêt' || cmd.statut === 'Récupéré') && (
+            <p style={{fontSize:11.5, color:'#B45309', margin:'4px 0 0', lineHeight:1.4}}>
+              ⚠️ Cette commande est déjà « {cmd.statut} ». Si un article a été repassé/traité, la rémunération déjà calculée pour le repasseur ne sera pas réajustée automatiquement.{cmd.statut==='Récupéré' ? ' Le client a déjà récupéré ses articles — ne modifiez les quantités ici que pour corriger une erreur de saisie, pas pour reprendre un article déjà remis.' : ''}
+            </p>
+          )}
+        </div>
         <div>
           <label>Numéro de reçu</label>
           <input type="text" className="mono" value={numero} onChange={e=>{ setNumero(e.target.value.toUpperCase()); setErreur(''); }} placeholder="Ex : KIPE-2610-0160" />
@@ -11411,7 +11498,7 @@ function EditCommandeModal({ cmd, site, updateSite, onClose, employeId=null, db 
         </div>
       </div>
       {demandeConfirmation && (
-        <ConfirmerModification db={db} site={site} employeId={employeId} avecMotif={numeroChange || rabaisChange}
+        <ConfirmerModification db={db} site={site} employeId={employeId} avecMotif={numeroChange || rabaisChange || lignesChange}
           message={<>Modifier la commande <b>{cmd.numero}</b> : {listeChangements().join(' ; ')}</>}
           actionLabel="Confirmer la modification"
           onConfirm={enregistrer}
